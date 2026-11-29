@@ -223,5 +223,5 @@ AGPL-3.0-only. The client (`public/ov-connect.js`) is part of this repository un
 <!-- versions:start -->
 - openvibe-contracts: v0.454.0
 - openvibe-sdk: v0.192.0
-- openvibe-shared: v4.351.0
+- openvibe-shared: v4.352.0
 <!-- versions:end -->
