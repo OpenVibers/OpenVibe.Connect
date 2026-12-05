@@ -154,7 +154,7 @@ function createShares(s, { config }) {
             local_port: Number(row.local_port),
             mode: row.mode,
             party_slug: row.party_slug || null,
-            ...(row.link_egress ? { link_egress: true } : {}),
+            ...(row.link_egress ? { link_egress: true, node_name: row.node_name || null } : {}),
             ...(row.link_preview ? { link_preview: true } : {}),
             named: Array.isArray(row.named) ? row.named : [],
             status: row.status,
