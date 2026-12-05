@@ -59,6 +59,14 @@ function picker(mode = 'named') {
 
 function shareRow(s, { connected }) {
     const state = s.status !== 'active' ? ['closed', 'is-closed'] : connected ? ['connected', 'is-on'] : ['not connected', 'is-off'];
+    // A machine's own connection (Link's job worker reaches the internet through it): named by its machine, not by its
+    // address (the owner, 12-05: "egress--01m93v7tc82eann1x14f6w58yp.openvibe.link" in the list said nothing).
+    if (s.link_egress) {
+        return `<li class="cn-share is-machine"><a href="/shares/${esc(s.id)}">
+<span class="cn-share-dot ${state[1]}" aria-hidden="true"></span>
+<span class="cn-share-main"><b>${esc(s.node_name || 'Your computer')}</b><span>${esc(state[0])} · internet for its jobs · only you</span></span>
+${kit.icon('chevron')}</a></li>`;
+    }
     return `<li class="cn-share"><a href="/shares/${esc(s.id)}">
 <span class="cn-share-dot ${state[1]}" aria-hidden="true"></span>
 <span class="cn-share-main"><b>${esc(s.host)}</b><span>${esc(state[0])} · port ${esc(s.local_port)} · ${esc(MODE_TEXT[s.mode] || s.mode)}</span></span>
@@ -115,13 +123,16 @@ ${modeChoices(values.mode || 'owner', staff)}
 
 function yourShares({ viewer, shares, connectedIds, form, domain }) {
     if (!viewer || viewer.kind !== 'user') return '';
-    const open = shares.filter((s) => s.status === 'active');
+    // Machines' own connections are folded under the person's shares: they are made by Link, not by hand.
+    const machines = shares.filter((s) => s.status === 'active' && s.link_egress);
+    const open = shares.filter((s) => s.status === 'active' && !s.link_egress);
     const closed = shares.filter((s) => s.status !== 'active');
+    const machineList = machines.length ? `<details class="cn-closed cn-machines"><summary>Machine connections (${machines.length})</summary><p class="cn-fine">Link makes one for each computer that runs jobs, so a job reaches the internet through that computer. Only you can open them.</p><ul class="cn-shares">${machines.map((s) => shareRow(s, { connected: connectedIds.has(s.id) })).join('')}</ul></details>` : '';
     const list = open.length
         ? `<ul class="cn-shares">${open.map((s) => shareRow(s, { connected: connectedIds.has(s.id) })).join('')}</ul>`
         : kit.empty({ icon: 'link', title: 'No shares yet', text: 'Make one below: a name, a port and who can open it.', action: { href: '#new', label: 'Make a share', icon: 'plus' } });
     const closedList = closed.length ? `<details class="cn-closed"><summary>Closed shares (${closed.length})</summary><ul class="cn-shares">${closed.map((s) => shareRow(s, { connected: false })).join('')}</ul></details>` : '';
-    return `<section class="cn-yours" aria-labelledby="cn-yours-h"><h2 id="cn-yours-h">Your shares</h2>${list}${closedList}${createForm({ domain, username: viewer.username, ...(form || {}), staff: viewer.role === 'admin' })}</section>`;
+    return `<section class="cn-yours" aria-labelledby="cn-yours-h"><h2 id="cn-yours-h">Your shares</h2>${list}${machineList}${closedList}${createForm({ domain, username: viewer.username, ...(form || {}), staff: viewer.role === 'admin' })}</section>`;
 }
 
 function home({ viewer, shares = [], connectedIds = new Set(), stats = {}, baseUrl, form = null, domain = 'openvibe.link' }) {
@@ -454,4 +465,4 @@ function message({ title, text, link = null }) {
 
 function notFound() { return message({ title: 'Not found', text: 'There is no page here.', link: { href: '/', label: 'OpenVibe Connect' } }); }
 
-module.exports = { home, sharePage, grantDenied, oauthConsent, reportForm, reportsAdmin, message, notFound, MODE_TEXT, fmtBytes, ago, until, requestRow, size };
+module.exports = { home, yourShares, sharePage, grantDenied, oauthConsent, reportForm, reportsAdmin, message, notFound, MODE_TEXT, fmtBytes, ago, until, requestRow, size };
