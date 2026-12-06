@@ -88,7 +88,10 @@ const PROVIDERS = Object.freeze({
                 body: JSON.stringify({ grant_type: 'authorization_code', code: 'openvibe-test', redirect_uri: REDIRECT }),
             });
             const body = await json(r);
-            if (body.error === 'invalid_grant') return;
+            // Notion checks the client first: a wrong pair answers 401 invalid_client, while a good pair with a made-up
+            // code answers 400 — invalid_grant, or invalid_request for a code that is not even UUID-shaped (12-06: a good
+            // pair failed this test on invalid_request).
+            if (r.status === 400 && (body.error === 'invalid_grant' || body.error === 'invalid_request')) return;
             throw new Error(oauthReason(body, r.status));
         },
     },
