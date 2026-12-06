@@ -111,16 +111,17 @@ const PROVIDERS = Object.freeze({
         get_it_at: 'https://console.twilio.com/us1/account/keys-credentials/api-keys',
         get_it_how: 'Create a standard API key. The client ID is the account SID (AC...) or the API key SID (SK...); the secret is the auth token or API key secret.',
         test: async ({ clientId, clientSecret, fetchImpl }) => {
-            // An API key (SK…) is not an account: /Accounts/SK….json is a 404 whatever the secret (12-05: a good standard
-            // API key failed here). With a key, list the accounts it may read; with an account SID (AC…), read that account.
+            // An API key (SK…) is not an account, and Twilio's Accounts endpoints answer only Main keys (12-06: a good
+            // Standard key failed both /Accounts/SK….json and /Accounts.json). Its newer APIs take the account from the
+            // credentials and accept Standard keys: list one Messaging Service. An account SID (AC…) reads its account.
             const apiKey = /^SK/i.test(String(clientId || ''));
-            const url = apiKey ? 'https://api.twilio.com/2010-04-01/Accounts.json?PageSize=1'
+            const url = apiKey ? 'https://messaging.twilio.com/v1/Services?PageSize=1'
                 : `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(clientId)}.json`;
             const r = await fetchImpl(url, {
                 headers: { authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}` },
             });
             const body = await json(r);
-            if (r.ok && (apiKey ? Array.isArray(body.accounts) && body.accounts.length > 0 : body.sid)) return;
+            if (r.ok && (apiKey ? Array.isArray(body.services) : body.sid)) return;
             throw new Error(oauthReason(body, r.status));
         },
     },
