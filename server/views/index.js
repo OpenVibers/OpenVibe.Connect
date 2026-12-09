@@ -364,6 +364,8 @@ ${fresh}${rows}
 </form></section>`;
 }
 
+// A share's own page (plan 8.3, the Link family 12-05): its address with Copy, and Share, which opens the network's Share
+// sheet (ov-share.js through kit-web.js) with its QR code and the people and places to send it to.
 function sharePage({ share, connected, tunnel = null, visits = [], requests = [], key = null, baseUrl, notice = null, error = null, staff = false, machines = [], hooks = [], apiKeys = [], newApiKey = null, oauthSessions = [], now = Date.now() }) {
     const closed = share.status !== 'active';
     const state = closed ? 'Closed' : connected ? 'Connected' : 'Not connected';
@@ -395,7 +397,10 @@ ${notice ? `<p class="cn-notice" role="status">${esc(notice)}</p>` : ''}
 ${error ? `<p class="cn-error" role="alert">${esc(error)}</p>` : ''}
 <header class="cn-head" data-cn-share="${esc(share.id)}"><span class="cn-state ${closed ? 'is-closed' : connected ? 'is-on' : 'is-off'}" role="status" aria-live="polite"><i aria-hidden="true"></i><span>${esc(state)}</span></span>
 <h1>${closed ? esc(share.host) : `<a href="${esc(share.url)}">${esc(share.host)}</a>`}</h1>
-<p data-cn-line>${esc(stateText)}</p></header>
+<p data-cn-line>${esc(stateText)}</p>
+${closed ? '' : `<div class="cn-share-actions"><code id="cn-addr">${esc(share.url)}</code>
+<button type="button" class="cn-btn cn-btn-quiet" data-ovk-copy="#cn-addr" hidden>${kit.icon('copy')} Copy</button>
+<a class="cn-btn cn-btn-quiet" href="${esc(share.url)}" data-ovk-share="${esc(share.host)}">${kit.icon('share')} <span>Share</span></a></div>`}</header>
 ${key ? keyBlock(share, key, baseUrl) : ''}
 <dl class="cn-facts">
 <div><dt>Who can open it</dt><dd>${esc(MODE_TEXT[share.mode] || share.mode)}${share.mode === 'named' && share.named.length ? `: ${share.named.map((n) => `@${esc(n)}`).join(', ')}` : ''}</dd></div>
