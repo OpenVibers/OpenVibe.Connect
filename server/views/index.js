@@ -407,7 +407,7 @@ ${key ? keyBlock(share, key, baseUrl) : ''}
 <div><dt>Port</dt><dd>localhost:${esc(share.local_port)}</dd></div>
 <div><dt>Requests</dt><dd>${esc(Number(share.requests).toLocaleString('en-US'))}</dd></div>
 <div><dt>Data</dt><dd>${esc(fmtBytes(share.bytes_in))} in · ${esc(fmtBytes(share.bytes_out))} out</dd></div>
-${share.node ? `<div><dt>Served by</dt><dd>${esc(share.node.name)} (OpenVibe Link)</dd></div>` : `<div><dt>Key</dt><dd><code>${esc(share.key_prefix)}…</code></dd></div>`}
+${share.node ? `<div><dt>Served by</dt><dd><a href="https://openvibe.link/machines${share.node.id ? `#machine-${encodeURIComponent(share.node.id)}` : ''}">${esc(share.node.name)}</a> (OpenVibe Link)</dd></div>` : `<div><dt>Key</dt><dd><code>${esc(share.key_prefix)}…</code></dd></div>`}
 <div><dt>Made</dt><dd>${esc(ago(share.created_at, now))}</dd></div>
 ${share.expires_at ? `<div><dt>${closed ? 'Ended' : 'Closes'}</dt><dd><time datetime="${esc(share.expires_at)}">${esc(closed ? ago(share.expires_at, now) : until(share.expires_at, now))}</time></dd></div>` : ''}
 </dl>
