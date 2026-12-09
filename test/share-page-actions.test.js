@@ -15,4 +15,7 @@ assert.match(open, /data-ovk-copy="#cn-addr"/, 'Copy');
 assert.match(open, /href="https:\/\/agents--sam\.openvibe\.link" data-ovk-share="agents--sam\.openvibe\.link"/, 'Share, with its QR code in the sheet');
 const closed = views.sharePage({ share: { ...base, status: 'closed' }, connected: false, baseUrl: 'https://connect.openvibe.link', visits: [], requests: [] });
 assert.ok(!closed.includes('cn-share-actions'), 'a closed share offers neither');
-console.log('share-page-actions: an open share has its address, Copy and Share');
+// Served by one of the owner's computers: the name links to its card on openvibe.link (plan 8.6).
+const served = views.sharePage({ share: { ...base, node: { id: 'nd_01XYZ', name: 'attic-pc' } }, connected: true, baseUrl: 'https://connect.openvibe.link', visits: [], requests: [] });
+assert.match(served, /<dt>Served by<\/dt><dd><a href="https:\/\/openvibe\.link\/machines#machine-nd_01XYZ">attic-pc<\/a> \(OpenVibe Link\)/, 'its machine, linked');
+console.log('share-page-actions: an open share has its address, Copy and Share, and links its machine');
