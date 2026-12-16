@@ -56,9 +56,12 @@ function layout(o) {
         brand: { sub: 'connect', tld: 'link' },
         apiBase: NETWORK_URL,
         links: NAV.map((l) => ({ ...l, active: l.href === active || (l.href !== '/' && pathNow.startsWith(`${l.href}/`)) })),
-        appBar: [
+        appBar: signedIn ? [
             { label: 'Shares', href: '/', icon: 'plug' },
             { label: 'New', href: '/#new', icon: 'plus' },
+        ] : [
+            { label: 'Shares', href: '/', icon: 'plug' },
+            { label: 'Sign in', href: '/auth/login?next=%2F%23new', icon: 'plus' },
         ],
         silentLogin: `${String(config.baseUrl).replace(/\/+$/, '')}/auth/login?silent=1&next={url}`,
         sessionUrl: '/auth/me',
