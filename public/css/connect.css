@@ -220,3 +220,5 @@
   .cn-addr { flex-wrap: wrap; align-items: flex-start; }
   .cn-addr-tail { flex: 0 0 100%; white-space: normal; overflow-wrap: anywhere; padding-bottom: 10px; }
 }
+/* Task 83 (12-16): signed-out home clears the fixed bottom bar on phones (#1516, #1779). */
+@media (max-width: 640px) { .cn-wrap { padding-bottom: 104px; } }
