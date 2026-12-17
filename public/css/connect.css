@@ -214,3 +214,6 @@
 /* A share's address, Copy and Share under its name (plan 8.3). */
 .cn-share-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px}
 .cn-share-actions code{min-width:0;max-width:100%;overflow-wrap:anywhere;padding:6px 10px;border-radius:10px;background:color-mix(in srgb,var(--text-primary,#e6edf7) 7%,transparent)}
+
+/* Task 83 (12-16): signed-out home clears the fixed bottom bar on phones (#1516, #1779). */
+@media (max-width: 640px) { .cn-wrap { padding-bottom: 104px; } }
