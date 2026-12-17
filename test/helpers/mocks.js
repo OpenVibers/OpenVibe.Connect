@@ -126,6 +126,12 @@ async function startNetwork() {
             return json(200, { nodes: st.nodes.filter((n) => n.owner === u.subject).map((n) => ({ principal: n.id, node_id: n.node_id, name: n.name, owner: { kind: 'user', subject: n.owner }, status: n.status, paired_for: { service: 'bot', ref: 'rob_x' }, last_seen_at: n.last_seen_at, created_at: '2026-11-01T00:00:00.000Z' })) });
         }
 
+        if (url.pathname === '/internal/identity/resolve' && req.method === 'GET') {
+            if (!req.headers.authorization) return problem(json, 401, 'auth.required', 'missing service token');
+            const u = st.byUsername.get(url.searchParams.get('username'));
+            return u ? json(200, { subject: { type: 'user', id: u.subject }, username: u.username })
+                : problem(json, 404, 'identity.subject_not_found', 'unknown username');
+        }
         if (url.pathname === '/internal/identity/resolve-batch' && req.method === 'POST') return json(200, { results: {} });
         if (url.pathname === '/internal/notifications/push' && req.method === 'POST') return json(200, { ok: true });
 

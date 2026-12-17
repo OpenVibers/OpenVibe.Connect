@@ -27,6 +27,9 @@
 const crypto = require('crypto');
 
 const LABEL_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,39}$/;
+const BINDINGS = Symbol('named immutable recipients');
+const sameBindings = (a, b) => a === b || Boolean(a && b && Object.keys(a).length === Object.keys(b).length
+    && Object.entries(a).every(([k, v]) => Object.hasOwn(b, k) && b[k] === v));
 const MODES = ['owner', 'named', 'signin'];
 const RESERVED_LABELS = new Set(['www', 'api', 'app', 'admin', 'connect', 'hooks', 'edge', 'share', 'status', 'mail', 'space', 'auth', 'login', 'openvibe']);
 const USERNAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
@@ -129,7 +132,7 @@ function expiresIn(value) {
     return n;
 }
 
-function createShares(s, { config }) {
+function createShares(s, { config, resolveNamed }) {
     const { db } = s;
     const domain = config.shares.domain;
     const scheme = config.shares.scheme;
@@ -157,6 +160,8 @@ function createShares(s, { config }) {
             ...(row.link_egress ? { link_egress: true, node_name: row.node_name || null } : {}),
             ...(row.link_preview ? { link_preview: true } : {}),
             named: Array.isArray(row.named) ? row.named : [],
+            named_requires_review: row.mode === 'named' && Array.isArray(row.named) && row.named.length > 0 && row.named_subjects == null,
+            [BINDINGS]: row.named_subjects ?? null,
             status: row.status,
             policy_version: Number(row.policy_version),
             key_prefix: row.node_id ? null : row.key_prefix,
@@ -199,6 +204,13 @@ function createShares(s, { config }) {
         return share;
     }
 
+    async function bindRecipients(names, existing = {}) {
+        const previous = existing || {};
+        const missing = names.filter((name) => !Object.hasOwn(previous, name));
+        const supplied = new Map(missing.length ? await resolveNamed(missing) : []);
+        return Object.fromEntries(names.map((name) => [name, Object.hasOwn(previous, name) ? previous[name] : supplied.get(name)]));
+    }
+
     async function create(owner, input = {}) {
         if (!owner || !owner.subject || !owner.username) throw new ShareError(401, 'token.required', 'Sign in to make a share.');
         const label = String(input.label || '').trim().toLowerCase();
@@ -211,6 +223,7 @@ function createShares(s, { config }) {
         if (!MODES.includes(mode)) throw new ShareError(422, 'share.invalid_mode', `Who can open it: ${MODES.join(', ')}.`);
         if (mode === 'signin' && !isStaff(owner)) throw new ShareError(403, 'share.signin_not_yet', SIGNIN_NOT_YET);
         const named = normalizeNamed(input.named);
+        const bound = mode === 'named' ? await bindRecipients(named) : {};
         const host = hostFor(label, owner.username, domain);
         if (!host) throw new ShareError(422, 'share.name_too_long', 'That name and your username make an address longer than 63 characters. Pick a shorter name.');
         const note = input.note ? String(input.note).slice(0, 200) : null;
@@ -229,9 +242,9 @@ function createShares(s, { config }) {
         const id = s.newId('shr');
         try {
             await db.exec(
-                `INSERT INTO shares (id, owner_subject, owner_username, label, host, local_port, mode, named, key_prefix, key_hash, note, expires_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, CASE WHEN $12::int IS NULL THEN NULL ELSE now() + make_interval(secs => $12::int) END)`,
-                [id, owner.subject, String(owner.username).slice(0, 64), label, host, port, mode, JSON.stringify(named), key.slice(0, 10), sha256(key), note, ttl],
+                `INSERT INTO shares (id, owner_subject, owner_username, label, host, local_port, mode, named, key_prefix, key_hash, note, expires_at, named_subjects)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, CASE WHEN $12::int IS NULL THEN NULL ELSE now() + make_interval(secs => $12::int) END, $13::jsonb)`,
+                [id, owner.subject, String(owner.username).slice(0, 64), label, host, port, mode, JSON.stringify(named), key.slice(0, 10), sha256(key), note, ttl, JSON.stringify(bound)],
             );
         } catch (err) {
             if (err && err.code === '23505') throw new ShareError(409, 'share.taken', 'That address is taken. Pick another name.');
@@ -249,24 +262,32 @@ function createShares(s, { config }) {
         if (!MODES.includes(mode)) throw new ShareError(422, 'share.invalid_mode', `Who can open it: ${MODES.join(', ')}.`);
         if (mode === 'signin' && mode !== share.mode && !isStaff(owner)) throw new ShareError(403, 'share.signin_not_yet', SIGNIN_NOT_YET);
         const named = input.named === undefined ? share.named : normalizeNamed(input.named);
+        if (share.named_requires_review && mode === 'named' && input.named !== undefined
+            && input.confirm_named !== true && input.confirm_named !== '1') {
+            throw new ShareError(409, 'share.confirm_recipients', 'Confirm the people you intend to share with before saving.');
+        }
+        const previous = share[BINDINGS];
+        const bound = mode !== 'named' ? {} : input.named === undefined && share.mode === 'named'
+            ? previous : await bindRecipients(named, previous);
         const port = input.port === undefined ? share.local_port : Number(input.port);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new ShareError(422, 'share.invalid_port', 'The port is a number from 1 to 65535.');
         const note = input.note === undefined ? share.note : (input.note ? String(input.note).slice(0, 200) : null);
-        const policyChanged = mode !== share.mode || JSON.stringify(named) !== JSON.stringify(share.named);
+        const policyChanged = mode !== share.mode || JSON.stringify(named) !== JSON.stringify(share.named) || !sameBindings(bound, previous);
         // offline_site: undefined keeps it; '' / null clears it (not a policy change: nobody is signed out).
         const keepOffline = input.offline_site === undefined;
         const offline = keepOffline ? null : offlineSite(input.offline_site, { domain: domain === 'openvibe.link' ? 'openvibe.website' : domain, scheme });
         // expires_in: undefined keeps the time it has; null / '' / 'never' takes it away; seconds set it from now.
         const keepExpiry = input.expires_in === undefined || input.expires_in === 'keep';
         const ttl = keepExpiry ? null : expiresIn(input.expires_in);
-        await db.exec(
+        const changed = await db.exec(
             `UPDATE shares SET mode = $2, named = $3::jsonb, local_port = $4, note = $5, updated_at = now(),
                     policy_version = policy_version + $6,
                     expires_at = CASE WHEN $7::boolean THEN expires_at WHEN $8::int IS NULL THEN NULL ELSE now() + make_interval(secs => $8::int) END,
-                    offline_site = CASE WHEN $9::boolean THEN offline_site ELSE $10 END
-              WHERE id = $1`,
-            [share.id, mode, JSON.stringify(named), port, note, policyChanged ? 1 : 0, keepExpiry, ttl, keepOffline, offline],
+                    offline_site = CASE WHEN $9::boolean THEN offline_site ELSE $10 END, named_subjects = $11::jsonb
+              WHERE id = $1 AND policy_version = $12 AND status = 'active'`,
+            [share.id, mode, JSON.stringify(named), port, note, policyChanged ? 1 : 0, keepExpiry, ttl, keepOffline, offline, JSON.stringify(bound), share.policy_version],
         );
+        if (!changed) throw new ShareError(409, 'share.policy_changed', 'This policy changed. Reload it and try again.');
         return get(share.id);
     }
 
@@ -358,7 +379,7 @@ function createShares(s, { config }) {
             return current;
         }
         const acting = { subject: owner, username, role: 'admin' };
-        const { share } = await create(acting, { label: party, port, mode: 'named', named: [username], expires_in: 86400, note: 'Shared party computer' });
+        const { share } = await create(acting, { label: party, port, mode: 'named', named: [], expires_in: 86400, note: 'Shared party computer' });
         try {
             await bindNode(acting, share.id, { id: node, name: 'Party host' });
             await db.exec('UPDATE shares SET party_slug = $2 WHERE id = $1', [share.id, party]);
@@ -373,9 +394,13 @@ function createShares(s, { config }) {
         if (!share || !share.party_slug || !share.node || share.node.id !== node || share.status !== 'active')
             throw new ShareError(404, 'party.not_found', 'No such party share');
         const named = normalizeNamed(members);
-        if (!named.includes(String(share.owner_username).toLowerCase())) named.push(String(share.owner_username).toLowerCase());
-        if (JSON.stringify(named) !== JSON.stringify(share.named)) {
-            await db.exec('UPDATE shares SET named = $2::jsonb, policy_version = policy_version + 1, updated_at = now() WHERE id = $1', [share.id, JSON.stringify(named)]);
+        const ownerLabel = String(share.owner_username).toLowerCase();
+        const recipients = named.filter((name) => name !== ownerLabel);
+        const bound = await bindRecipients(recipients, share[BINDINGS]);
+        if (JSON.stringify(named) !== JSON.stringify(share.named) || !sameBindings(bound, share[BINDINGS])) {
+            const changed = await db.exec("UPDATE shares SET named = $2::jsonb, named_subjects = $3::jsonb, policy_version = policy_version + 1, updated_at = now() WHERE id = $1 AND policy_version = $4 AND status = 'active'",
+                [share.id, JSON.stringify(named), JSON.stringify(bound), share.policy_version]);
+            if (!changed) throw new ShareError(409, 'share.policy_changed', 'This policy changed. Retry the member update.');
         }
         return get(share.id);
     }
@@ -487,7 +512,7 @@ function createShares(s, { config }) {
         if (!share || share.status !== 'active' || !viewer || !viewer.subject) return false;
         if (viewer.subject === share.owner_subject) return true;
         if (share.mode === 'signin') return true;
-        if (share.mode === 'named') return Boolean(viewer.username) && share.named.includes(String(viewer.username).toLowerCase());
+        if (share.mode === 'named') return Object.values(share[BINDINGS] || {}).includes(viewer.subject);
         return false;
     }
 
