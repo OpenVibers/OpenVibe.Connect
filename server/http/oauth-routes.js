@@ -100,13 +100,15 @@ function createOAuthRoutes(ctx) {
         if (!signedIn(req)) return res.redirect(303, `/auth/login?next=${encodeURIComponent(req.originalUrl)}`);
         if (!shares.allows(ok.share, req.viewer)) {
             if (proxy) proxy.denied(ok.share, req.viewer);
-            return page(req, res, { title: 'Not for you', body: views.grantDenied({ share: ok.share, viewer: req.viewer }) }, 403);
+            const ownerLabel = await ctx.ownerLabel(ok.share);
+            return page(req, res, { title: 'Not for you', body: views.grantDenied({ share: ok.share, viewer: req.viewer, ownerLabel }) }, 403);
         }
         // The answer redirects to the app: this page's form-action must allow that one origin, or the browser refuses
         // the redirect after the form is sent (CSP applies form-action to the redirects of a submission).
         const csp = res.get('Content-Security-Policy');
         if (csp) res.set('Content-Security-Policy', csp.replace(/form-action ([^;]*)/, (_, list) => `form-action ${list} ${new URL(q.redirect_uri).origin}`));
-        return page(req, res, { title: `Let ${ok.client.name} in?`, body: views.oauthConsent({ client: ok.client, share: ok.share, viewer: req.viewer, fields: q }) });
+        const ownerLabel = await ctx.ownerLabel(ok.share, { allowed: true });
+        return page(req, res, { title: `Let ${ok.client.name} in?`, body: views.oauthConsent({ client: ok.client, share: ok.share, viewer: req.viewer, fields: q, ownerLabel }) });
     });
 
     r.post('/oauth/authorize', express.urlencoded({ extended: false, limit: '16kb' }), async (req, res) => {
@@ -118,7 +120,10 @@ function createOAuthRoutes(ctx) {
         const ok = await checked(req, res, q);
         if (!ok) return undefined;
         if (req.body.decision !== 'allow') return res.redirect(303, back(q.redirect_uri, { error: 'access_denied', error_description: 'The person said no.', state: q.state }));
-        if (!shares.allows(ok.share, req.viewer)) return page(req, res, { title: 'Not for you', body: views.grantDenied({ share: ok.share, viewer: req.viewer }) }, 403);
+        if (!shares.allows(ok.share, req.viewer)) {
+            const ownerLabel = await ctx.ownerLabel(ok.share);
+            return page(req, res, { title: 'Not for you', body: views.grantDenied({ share: ok.share, viewer: req.viewer, ownerLabel }) }, 403);
+        }
         const code = oauth.issueCode({ client: ok.client, share: ok.share, viewer: req.viewer, redirectUri: q.redirect_uri, challenge: q.code_challenge });
         return res.redirect(303, back(q.redirect_uri, { code, state: q.state }));
     });

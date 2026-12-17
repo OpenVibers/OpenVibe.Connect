@@ -310,12 +310,12 @@ ${rows}</section>`;
 }
 
 /** The consent page of an MCP client's sign-in (CON-16): who asks, for which share, as whom. */
-function oauthConsent({ client, share, viewer, fields }) {
+function oauthConsent({ client, share, viewer, fields, ownerLabel }) {
     const hidden = Object.entries(fields).map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join('');
     let to = '';
     try { to = new URL(fields.redirect_uri).host; } catch { /* checked before */ }
     return `<div class="cn-wrap cn-page cn-narrow"><header class="cn-head"><h1>Let ${esc(client.name)} use ${esc(share.host)}?</h1>
-<p><b>${esc(client.name)}</b> (it goes back to <code>${esc(to)}</code>) asks to use <b>${esc(share.host)}</b>, shared by ${esc(share.owner_username)}, as ${viewer.username ? `@${esc(viewer.username)}` : 'you'}.</p></header>
+<p><b>${esc(client.name)}</b> asks to use <b>${esc(share.host)}</b> as ${viewer.username ? `@${esc(viewer.username)}` : 'you'}. ${ownerLabel ? `Shared by ${esc(ownerLabel)}.` : "The owner's name is unavailable."} You’ll return to <code>${esc(to)}</code>.</p></header>
 <ul class="cn-fine">
 <li>It can use what this share answers, as you would. Nothing else of your OpenVibe account.</li>
 <li>It stays signed in until the share changes who it lets in, its owner signs it out, or 30 days pass unused.</li>
@@ -426,10 +426,10 @@ ${danger}
 </div>`;
 }
 
-function grantDenied({ share, viewer }) {
+function grantDenied({ share, viewer, ownerLabel }) {
     return `<div class="cn-wrap cn-page cn-narrow"><header class="cn-head"><span class="cn-state is-closed"><i aria-hidden="true"></i>Not for you</span>
 <h1>You can't open ${esc(share.host)}</h1>
-<p>${esc(share.owner_username)} has not let ${viewer && viewer.username ? `@${esc(viewer.username)}` : 'this account'} in. Ask them to add your OpenVibe username to the share.</p></header>
+<p>${esc(ownerLabel || 'The share owner')} has not let ${viewer && viewer.username ? `@${esc(viewer.username)}` : 'this account'} in. Ask them to add your OpenVibe username to the share.</p></header>
 <p><a class="cn-btn cn-btn-quiet" href="/auth/logout?next=${encodeURIComponent(`/grant?share=${share.id}`)}">Use another account</a></p>
 <p class="cn-fine"><a href="/report?host=${encodeURIComponent(share.host)}">Report this share</a></p></div>`;
 }

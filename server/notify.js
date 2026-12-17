@@ -40,7 +40,7 @@ function createNotifier({ config, fetchImpl = globalThis.fetch, log = console } 
     async function shareBack(subject, share) {
         return push(subject, {
             category: 'service', icon: '🔌', title: `${share.host} is back`,
-            message: `${share.owner_username}'s computer is connected again. Open it while it is.`, url: share.url,
+            message: 'The computer is connected again. You can open the share now.', url: share.url,
         });
     }
 

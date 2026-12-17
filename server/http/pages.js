@@ -252,7 +252,8 @@ function createPageRoutes(ctx) {
         if (!signedIn(req)) return res.redirect(303, loginTo(req.originalUrl));
         if (!shares.allows(share, req.viewer)) {
             proxy.denied(share, req.viewer);
-            return page(req, res, { title: 'Not for you', body: views.grantDenied({ share, viewer: req.viewer }) }, 403);
+            const ownerLabel = await ctx.ownerLabel(share);
+            return page(req, res, { title: 'Not for you', body: views.grantDenied({ share, viewer: req.viewer, ownerLabel }) }, 403);
         }
         const code = gate.mintCode({ shareId: share.id, subject: req.viewer.subject, username: req.viewer.username, host: share.host });
         res.set('Referrer-Policy', 'no-referrer');
