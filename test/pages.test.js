@@ -12,6 +12,7 @@ const { check, done } = require('./helpers/check');
     const t = await boot();
     const kim = t.network.addUser('kim');
     const lee = t.network.addUser('lee');
+    t.network.addUser('sam');
     let id;
 
     await check('a guest sees what Connect is and a sign-in to start; no form', async () => {

@@ -80,7 +80,8 @@ async function createApp(opts = {}) {
             log.warn('[OpenVibe.Connect] owner settings unavailable, sign-in apps fall back to the environment:', err && err.message);
         }
     }
-    const shares = createShares(s, { config });
+    const resolveNamed = require('./named-identity').createNamedResolver({ config, fetchImpl });
+    const shares = createShares(s, { config, resolveNamed });
     // "Tell me when it's back" (CON-17): when a share's computer connects, everyone waiting on it gets one notification.
     const notifier = opts.notifier || require('./notify').createNotifier({ config, fetchImpl, log });
     // A person's computer as OpenVibe Link (CON-4): its node token and a single-use tunnel token; its owner's machines.
