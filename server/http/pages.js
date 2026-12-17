@@ -335,16 +335,37 @@ function createPageRoutes(ctx) {
         'API (a person\'s Network token as a Bearer): GET/POST /api/v1/shares, GET/PATCH/DELETE /api/v1/shares/{id}, POST /api/v1/shares/{id}/key.',
         'Source: https://github.com/OpenVibers/OpenVibe.Connect (AGPL-3.0).',
     ].join(' ');
-    const LLMS_SECTIONS = [{ title: 'Start here', links: [{ title: NAME, url: abs('/'), note: 'your shares and the form to make one' }] }];
+    const LLMS_SECTIONS = [
+        { title: 'Start here', links: [{ title: NAME, url: abs('/'), note: 'your shares and the form to make one' }] },
+        { title: 'API and agents', links: [
+            { title: 'OpenAPI 3.1 document', url: abs('/openapi.json'), note: 'the public Connect API' },
+            { title: 'Agent descriptor', url: abs('/.well-known/agent.json'), note: 'API, OpenAPI, MCP and policy' },
+            { title: 'MCP servers', url: abs('/.well-known/mcp.json'), note: 'the OpenVibe network MCP server' },
+            { title: 'The OpenVibe network for agents', url: 'https://openvibe.network/agents', note: 'every site and tool, MCP tools and CLI recipes' },
+        ] },
+    ];
     const LLMS_OPTIONAL = [
         { title: 'Client download', url: abs('/ov-connect.js'), note: 'one file, Node 22+' },
         { title: 'Sitemap', url: abs('/sitemap.xml') },
         { title: 'Full text for language models', url: abs('/llms-full.txt') },
     ];
-    const LLMS_HEADER = seo.llmsTxt({
+    const commandLine = () => `## Command line
+
+Public health, API paths, release and Markdown with curl and jq:
+
+\`\`\`sh
+curl -fsS "${site}/api/health" | jq '{service, version}'
+curl -fsS "${site}/openapi.json" | jq '.paths | keys | length'
+curl -fsS "${site}/release.json" | jq '{service, release}'
+curl -fsS -H "Accept: text/markdown" "${site}/" | head -20
+\`\`\``;
+    const llms = seo.llmsTxt({
         name: NAME, summary: SUMMARY, details: DETAILS, markdown: true, base: config.baseUrl,
         sections: LLMS_SECTIONS, optional: LLMS_OPTIONAL,
     });
+    const LLMS_HEADER = llms.includes('\n## Optional\n')
+        ? llms.replace('\n## Optional\n', `\n${commandLine()}\n\n## Optional\n`)
+        : `${llms}\n${commandLine()}`;
     r.get('/llms.txt', (req, res) => {
         res.type('text/plain').set('Cache-Control', 'public, max-age=3600').send(LLMS_HEADER);
     });
