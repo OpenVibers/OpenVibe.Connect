@@ -120,6 +120,7 @@ async function createApp(opts = {}) {
     const hooks = createHooks(s, { config, outbox, now: s.now, log });
 
     const ctx = { config, s, keys, sso, principal, settings, shares, tunnels, gate, proxy, apiKeys, oauth, notifier, linkAuth, machines, hooks, outbox, accountData, accountSend, log };
+    ctx.ownerLabel = require('./identity/owner-label').createOwnerLabel({ config, fetchImpl });
     ctx.probe = createProbe({ shares, proxy, config, log, now: s.now });
     ctx.probeDelayMs = opts.probeDelayMs != null ? opts.probeDelayMs : 10_000;
 

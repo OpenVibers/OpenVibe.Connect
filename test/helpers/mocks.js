@@ -111,6 +111,16 @@ async function startNetwork() {
             return json(400, { error: 'unsupported_grant_type' });
         }
 
+        if (url.pathname === '/internal/identity/resolve' && req.method === 'GET' && url.searchParams.has('subject_id')) {
+            const auth = serviceAuth.verifyServiceToken(String(req.headers.authorization || '').replace(/^Bearer /, ''),
+                { publicKey: publicPem, issuer, audience: 'openvibe.network' });
+            if (!auth.ok || !auth.claims.cap.includes('identity.subject.resolve')) return problem(json, 403, 'auth.required', 'missing capability');
+            const u = [...st.users.values()].find((user) => user.subject === url.searchParams.get('subject_id'));
+            if (!u) return problem(json, 404, 'identity.subject_not_found', 'unknown subject');
+            return json(200, { subject: { type: 'user', id: u.subject }, username: u.username, display_name: u.display_name,
+                banned: Boolean(u.banned), deleted: Boolean(u.deleted) });
+        }
+
         if (url.pathname === '/api/v1/me/follows' && req.method === 'GET') {
             const u = userFrom(req);
             if (u === 'expired') return problem(json, 401, 'auth.expired', 'expired');

@@ -250,7 +250,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             return null;
         }
         if (overRate(share)) { visit(share, who, { denied: true }); sendProblem(req, res, 429, 'rate_limited', 'Too many requests', 'This share had too many requests in the last minute. Try again shortly.', { headers: { 'retry-after': '30' } }); return null; }
-        if (overBytes(share)) { visit(share, who, { denied: true }); sendProblem(req, res, 429, 'over_daily_limit', 'Over today\'s limit', `${share.owner_username}'s shares moved as much data as they can today. They open again at midnight UTC.`); return null; }
+        if (overBytes(share)) { visit(share, who, { denied: true }); sendProblem(req, res, 429, 'over_daily_limit', 'Over today\'s limit', 'This account has reached its daily data limit. Its shares open again at midnight UTC.'); return null; }
         const tunnel = tunnels.get(share.id);
         if (!tunnel && share.offline_site && wantsHtml(req)) {
             // CON-17: the owner named a site for when the computer is off. A bare site address keeps the page asked
@@ -267,7 +267,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             // Keep-online, v0 (CON-17): a browser waits on this page, asking again every 10 seconds, and lands on the app
             // the moment its computer is back; when it was last connected says how long the wait may be.
             const last = share.last_connected_at ? ` It was last connected ${ago(share.last_connected_at, now())}.` : '';
-            sendProblem(req, res, 503, 'offline', `${share.owner_username}'s computer is not connected`, `Nothing is connected to ${share.host} right now.${last} If it is yours, start ov-connect on your computer.`, {
+            sendProblem(req, res, 503, 'offline', 'The computer is not connected', `Nothing is connected to ${share.host} right now.${last} If it is yours, start ov-connect on your computer.`, {
                 link: { href: `${config.baseUrl}/shares/${share.id}`, text: 'Open the share page' }, headers: { 'retry-after': '10' },
                 refresh: 10, note: 'This page asks again every 10 seconds and opens the app as soon as the computer is back.',
                 notify: who && who.subject ? '/__ovc/notify' : '',
@@ -293,7 +293,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         const expired = share.expired || (share.status === 'active' && share.expires_at && Date.parse(share.expires_at) <= now());
         if (expired) { sendProblem(req, res, 410, 'expired', 'This share has ended', `${share.host} was shared until ${new Date(share.expires_at).toUTCString().replace(' GMT', ' UTC')}, and that time is up.`, { link: { href: config.baseUrl, text: 'What is OpenVibe Connect?' } }); return null; }
         if (share.status !== 'active' && share.closed_reason === 'report') { sendProblem(req, res, 410, 'closed', 'This share was closed', `OpenVibe closed ${share.host} after a report.`, { link: { href: config.baseUrl, text: 'What is OpenVibe Connect?' } }); return null; }
-        if (share.status !== 'active') { sendProblem(req, res, 410, 'closed', 'This share is closed', `${share.owner_username} closed ${share.host}.`, { link: { href: config.baseUrl, text: 'What is OpenVibe Connect?' } }); return null; }
+        if (share.status !== 'active') { sendProblem(req, res, 410, 'closed', 'This share is closed', `The owner closed ${share.host}.`, { link: { href: config.baseUrl, text: 'What is OpenVibe Connect?' } }); return null; }
         const canonicalHost = share.host;
         if (config.shares.redirectLegacy && parsed.host !== canonicalHost) {
             // Build from a validated host; preserve the original path and query, never its authority.
@@ -348,7 +348,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             if (tunnels.get(share.id)) { res.writeHead(303, { location: '/', 'cache-control': 'no-store', 'cloudflare-cdn-cache-control': 'no-store' }); return res.end(); }
             const ok = await shares.addWaiter(share.id, who.subject).catch(() => false);
             return sendPage(res, ok ? 200 : 429, ok ? 'We will tell you' : 'Too many waiting', ok
-                ? `You get one OpenVibe notification when ${share.owner_username}'s computer connects again. This page keeps asking too.`
+                ? 'You get one OpenVibe notification when the computer connects again. This page keeps asking too.'
                 : 'Too many people are waiting on this share already. This page keeps asking every 10 seconds.', { refresh: 10 });
         }
         // MCP OAuth (CON-16): the share says who signs its programs in (RFC 9728), to anyone, before the gate.
@@ -415,9 +415,9 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
                 if (m && m.code) rec.error = String(m.code).slice(0, 40);
                 if (res.headersSent) { res.destroy(); return; }
                 if (m && m.code === 'local_refused') {
-                    sendProblem(req, res, 502, 'local_refused', 'Nothing is listening', `${share.owner_username}'s computer is connected, but nothing answered on port ${port}.`);
+                    sendProblem(req, res, 502, 'local_refused', 'Nothing is listening', `The computer is connected, but nothing answered on port ${port}.`);
                 } else if (m && m.code === 'tunnel_closed') {
-                    sendProblem(req, res, 502, 'offline', 'The connection dropped', `${share.owner_username}'s computer disconnected while answering. Try again in a moment.`, { headers: { 'retry-after': '5' } });
+                    sendProblem(req, res, 502, 'offline', 'The connection dropped', 'The computer disconnected while answering. Try again in a moment.', { headers: { 'retry-after': '5' } });
                 } else {
                     sendProblem(req, res, 502, 'local_error', 'The app did not answer', 'The app on the other end stopped before it answered.');
                 }
@@ -430,7 +430,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             finished = true;
             rec.error = 'timeout';
             tunnel.abort(id, 'timeout');
-            sendProblem(req, res, 504, 'timeout', 'That took too long', `The app on ${share.owner_username}'s computer did not answer in ${Math.round(config.shares.requestTimeoutMs / 1000)} seconds.`);
+            sendProblem(req, res, 504, 'timeout', 'That took too long', `The app did not answer in ${Math.round(config.shares.requestTimeoutMs / 1000)} seconds.`);
         }, config.shares.requestTimeoutMs);
         headTimer.unref();
 
