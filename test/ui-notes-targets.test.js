@@ -1,0 +1,10 @@
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const layout = fs.readFileSync(path.join(__dirname, '..', 'server', 'render', 'layout.js'), 'utf8');
+const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'connect.css'), 'utf8');
+assert.ok(layout.includes("label: 'Sign in', href: '/auth/login?next=%2F%23new'"), 'the signed-out app bar names the sign-in task');
+assert.ok(layout.includes("appBar: signedIn ? ["), 'the signed-in bar still has New');
+assert.match(css, /@media \(max-width: 520px\) \{\n  \.cn-addr \{ flex-wrap: wrap;/, 'the address suffix wraps below the field on a phone');
+console.log('ui-notes-targets: Connect signed-out app bar and address suffix: passed');
