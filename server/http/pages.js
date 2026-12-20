@@ -23,6 +23,10 @@ const { sameOrigin } = require('./principal');
 const { send } = require('../render/layout');
 const views = require('../views');
 const { ShareError } = require('../shares');
+
+// One complete description for the front door, at most 160 characters, shared
+// by the meta tags, the JSON-LD and the layout default.
+const HOME_DESCRIPTION = 'OpenVibe Connect: share one port on your computer at its own HTTPS address, behind OpenVibe sign-in. Only the people you pick can open it.';
 const { HookError } = require('../hooks');
 const { ApiKeyError } = require('../api-keys');
 // Connect's README, its full public documentation, for /llms-full.txt (read once; empty if it is not shipped).
@@ -60,7 +64,8 @@ function createPageRoutes(ctx) {
         return page(req, res, {
             title: null,
             index: true,
-            description: 'OpenVibe Connect: share one port on your computer at its own HTTPS address, behind OpenVibe sign-in. Only the people you pick can open it. One file, Node 22, no router settings.',
+            description: HOME_DESCRIPTION,
+            jsonLd: [{ '@context': 'https://schema.org', '@type': 'WebSite', name: 'OpenVibe Connect', url: `${String(config.baseUrl).replace(/\/+$/, '')}/`, description: HOME_DESCRIPTION }],
             body: views.home({ viewer: req.viewer, shares: list, connectedIds: connectedIds(list), stats: await homeStats(), domain: config.shares.domain, baseUrl: config.baseUrl }),
         });
     });
