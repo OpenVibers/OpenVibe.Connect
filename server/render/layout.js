@@ -75,10 +75,12 @@ function layout(o) {
     return shell.page({
         name: SITE_NAME,
         lang: 'en',
-        title: o.title || `${SITE_NAME}: ${TAGLINE}`,
-        titleSuffix: o.title ? ` · ${SITE_NAME}` : '',
+        // Suffix-fit: the brand joins the title only when the whole fits 60; the
+        // shared shell clips what is left. The default title is the same shape.
+        title: (() => { const full = o.title ? `${o.title} · ${SITE_NAME}` : `${SITE_NAME} · ${TAGLINE.replace(/\.$/, '')}`; return full.length <= 60 ? full : (o.title ? String(o.title) : full); })(),
+        titleSuffix: '',
         siteName: SITE_NAME,
-        description: o.description || `${SITE_NAME}: ${TAGLINE} Share one port on your computer at its own address, behind OpenVibe sign-in.`,
+        description: o.description || 'OpenVibe Connect: share one port on your computer at its own HTTPS address, behind OpenVibe sign-in. Only the people you pick can open it.',
         canonical,
         robots: o.robots || (o.index ? 'index, follow' : 'noindex, follow'),
         jsonLd: (o.jsonLd || [seo.jsonLd.website({ name: SITE_NAME, url: `${config.baseUrl}/`, description: `${SITE_NAME}: ${TAGLINE}` })]).filter(Boolean),
