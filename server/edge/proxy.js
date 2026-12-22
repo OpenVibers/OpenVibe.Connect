@@ -519,10 +519,14 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
     /**
      * One stored webhook to the share's computer (CON-15): the request as it arrived, at the hook's path, with
      * x-openvibe-hook, x-openvibe-event-id and x-openvibe-received-at (the original arrival time) so the app can tell,
-     * dedupe and preserve order. The answer's body is read and dropped.
-     * → { status } when the app answered, { offline: true } with no computer, { error } when it broke on the way.
+     * dedupe and preserve order. The answer's body is read and dropped. until (ms) is when it stops being deliverable
+     * (its 72 hours or the share's deadline): the clock is checked here, in the same turn as the send, so a deadline
+     * crossed after the caller's last recheck still holds it back.
+     * → { status } when the app answered, { offline: true } with no computer, { gone: true } past until, { error } when
+     * it broke on the way.
      */
-    function deliverHook(share, { method, path, headers = [], body, hookId, eventId, receivedAt }) {
+    function deliverHook(share, { method, path, headers = [], body, hookId, eventId, receivedAt, until = null }) {
+        if (until != null && now() >= until) return Promise.resolve({ gone: true });
         const tunnel = tunnels.get(share.id);
         if (!tunnel) return Promise.resolve({ offline: true });
         const port = (tunnel.clientInfo && tunnel.clientInfo.port) || share.local_port;

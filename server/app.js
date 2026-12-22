@@ -131,7 +131,9 @@ async function createApp(opts = {}) {
         for (const ref of await hooks.pending(share.id)) {
             const q = await hooks.request(ref);
             if (!q) continue;
-            const out = await proxy.deliverHook(share, { method: q.method, path: q.path, headers: q.headers, body: q.body, hookId: q.hookId, eventId: q.eventId || q.ref, receivedAt: q.receivedAt });
+            // Nothing is awaited between request() and the handoff, which checks the clock against q.until as it sends.
+            const out = await proxy.deliverHook(share, { method: q.method, path: q.path, headers: q.headers, body: q.body, hookId: q.hookId, eventId: q.eventId || q.ref, receivedAt: q.receivedAt, until: q.until });
+            if (out.gone) continue;
             if (out.offline) break;
             if (!out.status || out.status >= 500) {
                 await hooks.fail(q.ref, out.status || null, out.error || `the app answered ${out.status}`);
