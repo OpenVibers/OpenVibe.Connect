@@ -17,6 +17,8 @@
  *   retire({ shareId }?) → { emptied, dropped }: bodies no one may receive any more are gone (delivered, address/share
  *   closed or past the share's deadline); closing a share runs it for that share right away, the sweep for all
  *
+ * Closing a share or removing an address, by any path, drops its webhooks' bodies and provider headers in that very
+ * statement (a database trigger, migrations/0022); retire() and the sweep then drop the rows no answer is coming for.
  * A handoff request() admits is an attempt until its answer is recorded (attempt_until, migrations/0021): closing its
  * share or removing its address meanwhile drops its body and provider headers at once, but its payload-free row stays
  * until then, so settle() or fail() still leaves a true receipt. One that never answers goes once attempt_until passes.

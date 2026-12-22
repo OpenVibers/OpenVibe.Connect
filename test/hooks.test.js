@@ -318,15 +318,14 @@ const SECRET = 'hook-delivery-secret-0123456789abcdef';
         assert.strictEqual(await kept(late.ref), false, 'closed on its deadline: gone, before the webhook sweep runs');
         assert.strictEqual(await receipts(late.ref), 1);
 
-        // Retirement failing never keeps a share open: the share closes, its body is no one's, and the sweep drops it.
+        // Retirement failing never keeps a share open, nor its body: the closing statement itself dropped it.
         const stuck = await waiting('close-fails');
         const realRetire = t.ctx.hooks.retire;
         t.ctx.hooks.retire = async () => { throw new Error('synthetic'); };
         try { assert.strictEqual((await t.ctx.shares.revoke({ subject: alex.subject }, stuck.share.id)).status, 'revoked'); } finally { t.ctx.hooks.retire = realRetire; }
         assert.strictEqual(await t.ctx.hooks.request(stuck.ref), null);
-        assert.strictEqual(await kept(stuck.ref), true, 'left to the sweep');
-        await t.ctx.hooks.sweep();
-        assert.strictEqual(await kept(stuck.ref), false);
+        assert.strictEqual(await kept(stuck.ref), false, 'gone with the close, though the cleanup after it failed');
+        assert.strictEqual(await receipts(stuck.ref), 1);
     });
 
     await check('close-and-admitted-outcomes: a handoff in flight as its share closes or its address goes keeps a payload-free row, so its answer still leaves a true receipt', async () => {
@@ -386,13 +385,18 @@ const SECRET = 'hook-delivery-secret-0123456789abcdef';
         const sh = await t.makeShare(alex, { label: 'close-twice', port: app.port });
         const h = (await t.get(`/api/v1/shares/${sh.share.id}/hooks`, { as: alex, json: { path: '/webhooks/twice' } })).json().hook;
         const ref = (await t.get(`/h/${h.id}`, { method: 'POST', body: '{"twice":1}' })).json().id;
-        const kept = async () => Boolean(await db.maybe('SELECT id FROM hook_requests WHERE id = $1', [ref]));
+        // An attempt that was admitted and is over (its answer never came): only retire() drops its payload-free row.
+        assert.ok(await t.ctx.hooks.request(ref));
+        await db.exec("UPDATE hook_requests SET attempt_until = now() - interval '1 second' WHERE id = $1", [ref]);
+        const row = () => db.maybe('SELECT length(body)::int AS n, headers FROM hook_requests WHERE id = $1', [ref]);
         const realRetire = t.ctx.hooks.retire;
         t.ctx.hooks.retire = async () => { throw new Error('synthetic'); };
         try { assert.strictEqual((await t.get(`/api/v1/shares/${sh.share.id}`, { as: alex, method: 'DELETE' })).status, 200); } finally { t.ctx.hooks.retire = realRetire; }
-        assert.strictEqual(await kept(), true, 'the first let-go failed');
+        const left = await row();
+        assert.ok(left, 'the first let-go failed: the row is left');
+        assert.deepStrictEqual([left.n, left.headers], [0, []], 'but its body and provider headers went with the close');
         assert.strictEqual((await t.get(`/api/v1/shares/${sh.share.id}`, { as: alex, method: 'DELETE' })).status, 200);
-        assert.strictEqual(await kept(), false, 'the owner\'s retry drops it, without waiting for the sweep');
+        assert.strictEqual(await row(), null, 'the owner\'s retry drops it, without waiting for the sweep');
     });
 
     await check('shares ending on their deadline let their computers go before any webhook cleanup, and one share\'s failing cleanup leaves the others\'', async () => {
@@ -427,6 +431,96 @@ const SECRET = 'hook-delivery-secret-0123456789abcdef';
         assert.deepStrictEqual([connectedAtCleanup[a.share.id], connectedAtCleanup[b.share.id]], [false, false], 'both computers were let go before either cleanup ran');
         assert.strictEqual(bAtSweep, false, 'the other share\'s body went at its close, before the webhook sweep, though this one\'s cleanup failed');
         assert.strictEqual(await db.maybe('SELECT id FROM hook_requests WHERE id = $1', [a.ref]), null, 'and the sweep dropped the failed one\'s');
+    });
+
+    await check('every close path drops the payloads in the closing statement itself, with no cleanup after it: owner, party, report, deadline, any UPDATE, address removal, erasure', async () => {
+        const db = t.ctx.s.db;
+        const staff = t.network.addUser('staff_close_paths', { role: 'admin' });
+        const open = async (label) => {
+            const sh = await t.makeShare(alex, { label, port: app.port });
+            const h = (await t.get(`/api/v1/shares/${sh.share.id}/hooks`, { as: alex, json: { path: `/webhooks/${label}` } })).json().hook;
+            const post = async (n) => (await t.get(`/h/${h.id}`, { method: 'POST', body: JSON.stringify({ n, secret: 'payload' }), headers: { 'x-github-event': 'push' } })).json().id;
+            const waiting = await post(1);
+            const admitted = await post(2);
+            assert.ok(await t.ctx.hooks.request(admitted), 'a handoff in flight');
+            return { share: sh.share, hook: h, waiting, admitted };
+        };
+        const row = (ref) => db.maybe('SELECT length(body)::int AS n, headers FROM hook_requests WHERE id = $1', [ref]);
+        const payloadGone = async (x, how) => {
+            assert.strictEqual(await row(x.waiting), null, `${how}: the waiting webhook is dropped`);
+            const r = await row(x.admitted);
+            assert.ok(r, `${how}: the in-flight one keeps its payload-free row for its answer`);
+            assert.deepStrictEqual([r.n, r.headers], [0, []], `${how}: its body and provider headers are gone`);
+        };
+        const paths = {
+            owner: async (x) => assert.strictEqual((await t.get(`/api/v1/shares/${x.share.id}`, { as: alex, method: 'DELETE' })).status, 200),
+            party: async (x) => {
+                await db.exec("UPDATE shares SET party_slug = 'party-closepath', node_id = 'lnk_closepath' WHERE id = $1", [x.share.id]);
+                assert.strictEqual((await t.ctx.shares.closeParty(await t.ctx.shares.get(x.share.id), 'lnk_closepath')).status, 'revoked');
+            },
+            report: async (x) => {
+                const { id } = await t.ctx.shares.report({ host: x.share.host, reason: 'abuse' });
+                assert.strictEqual((await t.ctx.shares.handleReport({ subject: staff.subject, role: 'admin' }, id, 'close')).share.status, 'revoked');
+            },
+            deadline: async (x) => {
+                await db.exec("UPDATE shares SET expires_at = now() - interval '1 second' WHERE id = $1", [x.share.id]);
+                assert.ok((await t.ctx.expireSweep()).some((r) => r.id === x.share.id));
+            },
+            // A close path written later, or a close done by hand: the database still does it.
+            anyUpdate: async (x) => { await db.exec("UPDATE shares SET status = 'revoked' WHERE id = $1", [x.share.id]); },
+            addressByHand: async (x) => { await db.exec("UPDATE share_hooks SET status = 'removed' WHERE id = $1", [x.hook.id]); },
+        };
+        // The code's own cleanup after each close fails throughout: what is left is the database's guarantee alone.
+        const realRetire = t.ctx.hooks.retire;
+        const realSweep = t.ctx.hooks.sweep;
+        t.ctx.hooks.retire = async () => { throw new Error('synthetic'); };
+        t.ctx.hooks.sweep = async () => { throw new Error('synthetic'); };
+        const closing = [];
+        try {
+            for (const [how, close] of Object.entries(paths)) {
+                const x = await open(`closepath-${how.toLowerCase()}`);
+                closing.push(x);
+                await close(x);
+                await payloadGone(x, how);
+            }
+        } finally { t.ctx.hooks.retire = realRetire; t.ctx.hooks.sweep = realSweep; }
+        // The share whose address alone was removed is still open: closed here, like the others.
+        for (const x of closing) await db.exec("UPDATE shares SET status = 'revoked' WHERE id = $1 AND status = 'active'", [x.share.id]);
+        // Erasing the account deletes the share, and its webhooks with it.
+        const erased = await open('closepath-erased');
+        await db.exec('DELETE FROM shares WHERE id = $1', [erased.share.id]);
+        assert.strictEqual(await row(erased.waiting), null, 'erased: the waiting one is gone');
+        assert.strictEqual(await row(erased.admitted), null, 'erased: the in-flight one too');
+        // An open share and an open address are untouched by any other change to them.
+        const kept = await open('closepath-open');
+        await db.exec("UPDATE shares SET note = 'still open', status = 'active' WHERE id = $1", [kept.share.id]);
+        await db.exec("UPDATE share_hooks SET label = 'still open', status = 'active' WHERE id = $1", [kept.hook.id]);
+        assert.ok((await row(kept.waiting)).n > 0, 'an open share keeps its waiting body');
+        assert.ok((await t.ctx.hooks.request(kept.waiting)).body.toString().includes('payload'));
+        await t.get(`/api/v1/shares/${kept.share.id}`, { as: alex, method: 'DELETE' });
+    });
+
+    await check('a deadline inside the sweep\'s 30 seconds gets a run of its own at that moment: the share closes on time and its waiting body goes', async () => {
+        const db = t.ctx.s.db;
+        const sh = await t.makeShare(alex, { label: 'deadline-run', port: app.port });
+        const h = (await t.get(`/api/v1/shares/${sh.share.id}/hooks`, { as: alex, json: { path: '/webhooks/deadline-run' } })).json().hook;
+        const ref = (await t.get(`/h/${h.id}`, { method: 'POST', body: '{"due":1}' })).json().id;
+        const far = await t.makeShare(alex, { label: 'deadline-far', port: app.port });
+        await db.exec("UPDATE shares SET expires_at = now() + interval '10 minutes' WHERE id = $1", [far.share.id]);
+        await t.ctx.expireSweep();
+        assert.strictEqual(t.ctx.deadlineRun, null, 'a deadline past the next sweep needs no run of its own');
+        await db.exec("UPDATE shares SET expires_at = now() + interval '5 seconds' WHERE id = $1", [sh.share.id]);
+        await t.ctx.expireSweep();
+        const run = t.ctx.deadlineRun;
+        assert.ok(run && run.inMs > 0 && run.inMs <= 5100, `armed for the deadline (${run && run.inMs} ms)`);
+        // Its moment comes (the deadline moved to just past, rather than waiting here): the run closes it at once.
+        await db.exec("UPDATE shares SET expires_at = now() - interval '1 millisecond' WHERE id = $1", [sh.share.id]);
+        const due = await run.fire();
+        assert.ok(due.some((r) => r.id === sh.share.id), 'closed by its own run');
+        assert.strictEqual((await t.ctx.shares.get(sh.share.id)).status, 'revoked');
+        assert.strictEqual(await db.maybe('SELECT id FROM hook_requests WHERE id = $1', [ref]), null, 'its waiting body went with it');
+        assert.strictEqual(t.ctx.deadlineRun, null, 'nothing else is due soon');
+        await t.get(`/api/v1/shares/${far.share.id}`, { as: alex, method: 'DELETE' });
     });
 
     await check('past the owner\'s deadline, before the sweep marks the share closed: no waiting body reaches its connected computer', async () => {

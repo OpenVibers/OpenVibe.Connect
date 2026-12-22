@@ -81,7 +81,8 @@ async function createApp(opts = {}) {
         }
     }
     const resolveNamed = require('./named-identity').createNamedResolver({ config, fetchImpl });
-    // A share that closes (its owner, its deadline, a report) drops its waiting webhook bodies at once (W3-RIGHTS-04);
+    // A share that closes (its owner, its deadline, a report) loses its webhooks' payloads in the closing statement
+    // itself (migrations/0022_hook_close.sql); onClose then drops the rows no answer is coming for (W3-RIGHTS-04).
     // hooks is made below, before any share can close.
     const shares = createShares(s, { config, resolveNamed, log, onClose: (shareId) => hooks.retire({ shareId }) });
     // "Tell me when it's back" (CON-17): when a share's computer connects, everyone waiting on it gets one notification.
@@ -147,6 +148,29 @@ async function createApp(opts = {}) {
         return n;
     };
 
+    // The sweep runs every 30 seconds; a share's deadline inside that window gets a run of its own at that moment
+    // (W3-RIGHTS-04), so the share closes on time, not up to 30 seconds late, and its webhooks' payloads go with it.
+    const SWEEP_MS = 30_000;
+    const sweeping = opts.expirySweep !== false;
+    ctx.deadlineRun = null;
+    ctx.armDeadline = async () => {
+        let ms = null;
+        try { ms = await shares.nextDeadlineIn(); } catch (err) { log.warn('[OpenVibe.Connect] next deadline unknown, the sweep closes it:', err.message); return null; }
+        if (ctx.deadlineRun) { clearTimeout(ctx.deadlineRun.timer); ctx.deadlineRun = null; }
+        if (ms == null || ms > SWEEP_MS) return null;
+        // A few milliseconds past the deadline, so the database's clock has crossed it when the run closes the share.
+        const inMs = Math.max(0, Math.ceil(ms)) + 25;
+        const run = { inMs, timer: null, fire: null };
+        run.fire = () => {
+            if (ctx.deadlineRun === run) { clearTimeout(run.timer); ctx.deadlineRun = null; }
+            return ctx.expireSweep();
+        };
+        run.timer = setTimeout(run.fire, inMs);
+        run.timer.unref();
+        ctx.deadlineRun = run;
+        return inMs;
+    };
+
     /** Shares whose time is up close themselves (CON-6): their computers are disconnected and their lists forgotten. */
     ctx.expireSweep = async () => {
         let due = [];
@@ -156,11 +180,13 @@ async function createApp(opts = {}) {
         if (due.length) log.log(`[OpenVibe.Connect] ${due.length} share(s) ended on time`);
         // Webhooks and delivery-log rows past their 72 hours go, delivered or not (CON-15).
         try { const gone = await hooks.sweep(); if (gone) log.log(`[OpenVibe.Connect] ${gone} webhook(s) past 72 hours removed`); } catch (err) { log.warn('[OpenVibe.Connect] webhook sweep failed:', err.message); }
+        if (sweeping) await ctx.armDeadline();
         return due;
     };
-    if (opts.expirySweep !== false) {
-        ctx.expiryTimer = setInterval(() => { ctx.expireSweep(); }, 30_000);
+    if (sweeping) {
+        ctx.expiryTimer = setInterval(() => { ctx.expireSweep(); }, SWEEP_MS);
         ctx.expiryTimer.unref();
+        ctx.armDeadline();
     }
 
     /** A WebSocket upgrade: a share host goes through the gate; /tunnel on Connect's own host is a computer. */

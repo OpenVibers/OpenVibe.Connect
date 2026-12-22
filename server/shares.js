@@ -411,8 +411,10 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
     }
 
     /**
-     * A share just closed (its owner, its deadline, a report): whatever waits on it (its webhook bodies) is let go now,
-     * not at the next sweep. The share is closed either way: a failure here is a warning, and the sweep is the backstop.
+     * A share just closed (its owner, its deadline, a report). The closing statement itself already let its webhook
+     * payloads go (migrations/0022_hook_close.sql); this drops the payload-free rows no answer is coming for any more,
+     * now rather than at the next sweep. The share is closed either way: a failure here is a warning, and the sweep is
+     * the backstop for those rows.
      */
     async function closed(shareId) {
         if (!onClose) return;
@@ -500,6 +502,16 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         return due;
     }
 
+    /**
+     * Milliseconds until the earliest deadline of an open share, by the database's clock (the one expireDue closes by);
+     * null when no open share has one. The sweep in app.js runs again at that moment, so a share closes on time.
+     */
+    async function nextDeadlineIn() {
+        const r = await db.maybe(`SELECT (EXTRACT(EPOCH FROM (min(expires_at) - now())) * 1000)::float8 AS ms
+                                    FROM shares WHERE status = 'active' AND expires_at IS NOT NULL`);
+        return r && r.ms != null ? Number(r.ms) : null;
+    }
+
     async function touchConnected(id) { await db.exec('UPDATE shares SET last_connected_at = now() WHERE id = $1', [id]); }
 
     /** Flush counters gathered in memory: { [shareId]: { requests, bytesIn, bytesOut, visits: { [subject]: { username, requests, denied } } } } */
@@ -539,7 +551,7 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         return false;
     }
 
-    return { create, createEgress, createPreview, createParty, partyMembers, closeParty, list, get, byHost, byKey, byNode, bindNode, setPolicy, rotateKey, revoke, expireDue, report, openReports, handleReport, addWaiter, takeWaiters, touchConnected, flushCounters, visits, allows, view, domain };
+    return { create, createEgress, createPreview, createParty, partyMembers, closeParty, list, get, byHost, byKey, byNode, bindNode, setPolicy, rotateKey, revoke, expireDue, nextDeadlineIn, report, openReports, handleReport, addWaiter, takeWaiters, touchConnected, flushCounters, visits, allows, view, domain };
 }
 
 function iso(v) {
