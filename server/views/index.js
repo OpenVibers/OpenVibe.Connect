@@ -458,17 +458,24 @@ ${Object.entries(reasons).map(([k, v]) => `<label><input type="radio" name="reas
 
 /**
  * The rules for shares and how reports are handled, in public (plan 111). Every sentence matches the code: the
- * reasons are REPORT_REASONS; the limit is server/http/report-limit.js (memory only, forgotten an hour after an
- * address's newest report or at a restart), and the web server's request log records addresses like any request
- * (deploy/nginx); a share answers on every one of config.shares.domains; the probe runs a little after a computer
- * connects, at most once a day per share in memory, so a restart can bring it sooner, and it only files
- * (server/probe.js); only staff close or dismiss (shares.handleReport). The addresses come from openvibe-shared/legal.
- * It promises nothing that is not in place: public shares stay off until the owner's launch steps are done.
+ * reasons are REPORT_REASONS; the form's limit is server/http/report-limit.js (tries of the form, counted whether or not
+ * a report goes in, memory only, forgotten by a timer an hour after an address's last counted try, or at a restart),
+ * which is separate from the report (it keeps no address) and from the web server's request log (deploy/nginx; kept
+ * for the rolling period the privacy policy states); a report may give a share's address on any of
+ * config.shares.domains (shares.report → byHost's aliases), and with redirectLegacy the other addresses forward to the
+ * main one (edge/proxy.js); the probe (server/probe.js, app.js onConnect) reads the front page only a little after a
+ * computer connects, never on a schedule, skips a share it tried in the past day (memory only, so a restart or a very
+ * long list can bring it sooner), does not retry a read that failed, and only files; only staff close or dismiss
+ * (shares.handleReport). The addresses come from openvibe-shared/legal. It promises nothing that is not in place:
+ * public shares stay off until the owner's launch steps are done.
  */
-function rulesPage({ reasons = {}, contactEmail, copyrightEmail, domain, domains = [], perHour = 5 } = {}) {
+function rulesPage({ reasons = {}, contactEmail, copyrightEmail, domain, domains = [], redirectLegacy = false, perHour = 5 } = {}) {
     const mail = (a) => `<a href="mailto:${esc(a)}">${esc(a)}</a>`;
-    const ends = [...new Set([domain, ...domains].filter(Boolean))].map((d) => `.${esc(d)}`);
-    const endsIn = ends.length > 1 ? `${ends.slice(0, -1).join(', ')} or ${ends[ends.length - 1]}` : (ends[0] || '');
+    const others = [...new Set(domains.filter((d) => d && d !== domain))].map((d) => `.${esc(d)}`);
+    const otherList = others.length > 1 ? `${others.slice(0, -1).join(', ')} or ${others[others.length - 1]}` : (others[0] || '');
+    const where = others.length
+        ? `It ends in .${esc(domain)}; the same name ending in ${otherList} is the same share${redirectLegacy ? ` (that address forwards to the .${esc(domain)} one)` : ''}, and a report may give either.`
+        : `It ends in .${esc(domain)}.`;
     const count = ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'][perHour] || String(perHour);
     return `<div class="cn-wrap cn-page cn-narrow cn-rules"><header class="cn-head"><h1>Rules and reports</h1>
 <p>What a share may not be used for, how to report one, and who decides.</p></header>
@@ -477,12 +484,15 @@ function rulesPage({ reasons = {}, contactEmail, copyrightEmail, domain, domains
 <p>The OpenVibe <a href="/terms">terms</a> apply to every share as well.</p></section>
 <section aria-labelledby="cn-rules-report"><h2 id="cn-rules-report">Report a share</h2>
 <p><a class="cn-btn" href="/report">${kit.icon('flag')} Report a share</a></p>
-<p>Or write to ${mail(contactEmail)} with the share's address (it ends in ${endsIn}; a share answers at each of these). Copyright claims go to ${mail(copyrightEmail)}, as the <a href="/dmca">DMCA page</a> says.</p>
-<p>The form takes ${count} reports an hour from one network address. Connect counts them in its memory only, never in its database, and forgets the address an hour after its last report, or sooner when Connect restarts (which also starts the count again). Like every request to OpenVibe, the web server's request log records your network address too, as the <a href="/privacy">privacy policy</a> says; the report itself does not keep it. If you are signed in, the report keeps your account so staff can follow up. The share's owner is not told who reported it.</p></section>
+<p>Or write to ${mail(contactEmail)} with the share's address. ${where} Copyright claims go to ${mail(copyrightEmail)}, as the <a href="/dmca">DMCA page</a> says.</p>
+<p>What is kept, and where:</p>
+<ul><li><b>The report</b> keeps the share's address, what is wrong and what you wrote. If you are signed in, it keeps your account so staff can follow up. It never keeps your network address. The share's owner is not told who reported it.</li>
+<li><b>The form's limit</b> takes ${count} tries an hour from one network address. A try counts whether or not a report goes in (a mistyped address counts too); one that is turned away does not. Connect keeps this count in its memory only, never in its database, and forgets the address an hour after the last try it counted, or sooner when Connect restarts (which also starts the count again).</li>
+<li><b>The web server's request log</b> records your network address with every request to OpenVibe, this form included, and keeps it for the limited rolling period the <a href="/privacy">privacy policy</a> describes. It is separate from the report and from the form's count.</li></ul></section>
 <section aria-labelledby="cn-rules-who"><h2 id="cn-rules-who">Who decides</h2>
 <ul><li>A person on OpenVibe staff reads every report and either closes the share or dismisses the report.</li>
 <li>A closed share stops at once. Its address says it was closed after a report.</li>
-<li>A little after a share's computer connects, Connect reads the share's front page, at most once a day for each share. That count is kept in memory, so after Connect restarts a share can be read again sooner. If the page looks like a trap for passwords, cards or wallet phrases, it files a report. It never closes a share by itself.</li>
+<li>A little after a share's computer connects, Connect reads the share's front page once, unless it already tried for that share in the past day. It does not read on a schedule: while the computer stays connected the page is not read again, and a read that fails (the computer left, or the app did not answer) is not tried again until a later connection. When it last tried each share is kept in memory only, so after Connect restarts, or when it is tracking a very long list of shares, a share can be read again sooner. If the page looks like a trap for passwords, cards or wallet phrases, it files a report. It never closes a share by itself.</li>
 <li>Think we got it wrong? Write to ${mail(contactEmail)} and a person will look again.</li></ul></section>
 <section aria-labelledby="cn-rules-public"><h2 id="cn-rules-public">Public shares</h2>
 <p>There are none yet. Every visitor signs in with OpenVibe first. Public shares stay off until the owner's launch steps are done, including the Public Suffix List entry for ${esc(domain)}.</p></section></div>`;

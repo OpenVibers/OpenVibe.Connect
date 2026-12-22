@@ -91,8 +91,9 @@ async function createApp(opts = {}) {
         // Webhooks that waited for this computer (CON-15) go at once, oldest first; Events' later retry finds them
         // settled. One that fails waits for that retry.
         ctx.deliverWaiting(share).catch((err) => log.warn('[OpenVibe.Connect] waiting webhooks not handed over:', err.message));
-        // The signed probe (CON-9): once a day per share, a little after its computer connects (the app may still be
-        // starting), its front page is read for the signs of a credential trap; a likely one goes to staff review.
+        // The signed probe (CON-9): a little after a share's computer connects (the app may still be starting), and at
+        // most once a day per share, never on a schedule, its front page is read for the signs of a credential trap; a
+        // likely one goes to staff review.
         const probeTimer = setTimeout(() => { ctx.probe.run(share).catch(() => {}); }, ctx.probeDelayMs);
         if (probeTimer.unref) probeTimer.unref();
         const waiting = await shares.takeWaiters(share.id);

@@ -269,8 +269,10 @@ function createPageRoutes(ctx) {
 
     // ── Reports (CON-9 v0): anyone reports a share; staff read them and close a share. ──────────────────────────────
     const { REPORT_REASONS } = require('../shares');
-    // Five an hour from one network address, counted in memory and forgotten an hour later (server/http/report-limit.js).
+    // Five tries an hour from one network address, counted in memory and forgotten an hour after the last counted try
+    // by its own timer (server/http/report-limit.js); the process stop clears that timer (server/index.js).
     const reportLimit = createReportLimit({ now: (ctx.s && ctx.s.now) || (() => Date.now()) });
+    ctx.reportLimit = reportLimit;
     const overReports = (req) => reportLimit.over(req.ip);
     r.get('/report', (req, res) => page(req, res, { title: 'Report a share', body: views.reportForm({ host: String(req.query.host || '').slice(0, 200), reasons: REPORT_REASONS, signedIn: signedIn(req) }) }));
     r.post('/report', async (req, res) => {
@@ -288,7 +290,7 @@ function createPageRoutes(ctx) {
     });
     // The rules and how a report is handled, with OpenVibe's contact and copyright addresses from Shared (plan 111).
     const legal = require('openvibe-shared/legal');
-    r.get('/rules', (req, res) => page(req, res, { title: 'Rules and reports', index: true, description: 'What an OpenVibe Connect share may not be used for, how to report one, and who decides.', body: views.rulesPage({ reasons: REPORT_REASONS, contactEmail: legal.CONTACT_EMAIL, copyrightEmail: legal.CONTACT, domain: config.shares.domain, domains: config.shares.domains, perHour: reportLimit.perHour }) }));
+    r.get('/rules', (req, res) => page(req, res, { title: 'Rules and reports', index: true, description: 'What an OpenVibe Connect share may not be used for, how to report one, and who decides.', body: views.rulesPage({ reasons: REPORT_REASONS, contactEmail: legal.CONTACT_EMAIL, copyrightEmail: legal.CONTACT, domain: config.shares.domain, domains: config.shares.domains, redirectLegacy: config.shares.redirectLegacy, perHour: reportLimit.perHour }) }));
     const staffOnly = (req, res) => {
         if (!signedIn(req)) { res.redirect(303, loginTo(req.originalUrl)); return false; }
         if (req.viewer.role !== 'admin') { page(req, res, { title: 'Not found', body: views.notFound() }, 404); return false; }
