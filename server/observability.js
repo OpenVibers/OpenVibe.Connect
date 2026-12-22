@@ -8,7 +8,7 @@
 const { jwksStatus } = require('openvibe-sdk/auth');
 const { createReadiness } = require('openvibe-shared/ready');
 
-function createServiceReadiness({ s, config, valkey = null, release = null, tunnels = null }) {
+function createServiceReadiness({ s, config, valkey = null, release = null, tunnels = null, limits = null }) {
     return createReadiness({
         service: 'connect',
         release,
@@ -21,6 +21,8 @@ function createServiceReadiness({ s, config, valkey = null, release = null, tunn
                 },
             },
             { name: 'valkey', required: false, check: async () => (valkey ? valkey.ready() : { skipped: 'VALKEY_URL not set: per-caller limits count in this process only' }) },
+            // Where a share's requests per minute and an owner's bytes per day are counted: run one process unless shared.
+            { name: 'share_limits', required: false, check: () => (limits && limits.scope === 'shared' ? { ok: true, detail: { scope: 'shared' } } : { skipped: 'CONNECT_SHARED_LIMITS off: share limits count in this process only (one process)' }) },
             {
                 name: 'network_jwks', required: false,
                 check: () => {
