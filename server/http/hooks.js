@@ -70,7 +70,8 @@ function createHookRoutes(ctx) {
             await hooks.fail(stored.ref, out.status || null, out.error || `the app answered ${out.status}`);
             return res.status(503).json({ retry: out.error || `the app answered ${out.status}` });
         }
-        await hooks.settle(stored.ref, out.status);
+        // false: the other path settled it (or it was retired) meanwhile; say so rather than count it twice.
+        if (!(await hooks.settle(stored.ref, out.status))) return res.status(200).json({ delivered: true, status: out.status, settled: false });
         return res.status(200).json({ delivered: true, status: out.status });
     });
 

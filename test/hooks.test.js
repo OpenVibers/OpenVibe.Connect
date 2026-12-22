@@ -169,6 +169,45 @@ const SECRET = 'hook-delivery-secret-0123456789abcdef';
         await t.get(`/api/v1/shares/${made.share.id}/hooks/${h2.id}`, { as: alex, method: 'DELETE' });
     });
 
+    await check('retirement is one way: maintenance never puts a body back on a delivered, expired or closed webhook', async () => {
+        const db = t.ctx.s.db;
+        const h = (await t.get(`/api/v1/shares/${made.share.id}/hooks`, { as: alex, json: { path: '/x/retire' } })).json().hook;
+        const legacy = (id, body, extra = '') => db.exec(`INSERT INTO hook_requests (id, hook_id, method, headers, body, received_at, expires_at, event_id${extra ? ', delivered_at, status' : ''})
+            VALUES ($1, $2, 'POST', '[["x-github-event","push"]]'::jsonb, $3::bytea, now(), now() + interval '72 hours', $4${extra})`, [id, h.id, Buffer.from(body), `evt_${id}`]);
+        await legacy('hb_retire_waiting0001', 'still waiting');
+        await legacy('hb_retire_delivered01', 'old delivered body', ', now(), 200');
+        await legacy('hb_retire_expired0001', 'expired body');
+        await db.exec("UPDATE hook_requests SET expires_at = now() - interval '1 second' WHERE id = 'hb_retire_expired0001'");
+        // A settle between the legacy pass reading a body and writing it back: the write must not land.
+        const real = db.exec.bind(db);
+        db.exec = async (q, v) => {
+            if (/SET body = \$3/.test(q) && v[1] === 'hb_retire_waiting0001') { db.exec = real; await t.ctx.hooks.settle('hb_retire_waiting0001', 204); }
+            return real(q, v);
+        };
+        assert.strictEqual(await t.ctx.hooks.sealLegacy(), 0, 'nothing sealed: the only waiting body settled first');
+        db.exec = real;
+        const rows = await db.many("SELECT id, length(body)::int AS n, headers, delivered_at FROM hook_requests WHERE hook_id = $1 ORDER BY id", [h.id]);
+        const by = Object.fromEntries(rows.map((r) => [r.id, r]));
+        assert.strictEqual(by.hb_retire_waiting0001.n, 0, 'the settled body stays gone');
+        assert.deepStrictEqual(by.hb_retire_waiting0001.headers, [], 'and its provider headers');
+        assert.strictEqual(by.hb_retire_expired0001.n, Buffer.byteLength('expired body'), 'an expired body is not rewritten, only removed');
+        await t.ctx.hooks.sweep();
+        assert.strictEqual(await db.maybe("SELECT id FROM hook_requests WHERE id = 'hb_retire_expired0001'"), null, 'expired: removed');
+        const old = await db.one("SELECT length(body)::int AS n, headers FROM hook_requests WHERE id = 'hb_retire_delivered01'");
+        assert.deepStrictEqual([old.n, old.headers], [0, []], 'a delivered legacy row keeps no body or headers');
+        const log = await db.many('SELECT request_id, status, event_id FROM hook_deliveries WHERE hook_id = $1', [h.id]);
+        assert.deepStrictEqual(log.map((d) => [d.request_id, d.status, d.event_id]), [['hb_retire_waiting0001', 204, 'evt_hb_retire_waiting0001']], 'the receipt stays, true');
+        assert.strictEqual(await t.ctx.hooks.fail('hb_retire_waiting0001', 502, 'late'), false, 'a delivered webhook is never logged as failed');
+        // A waiting webhook and an expiry together: a legacy sealing that fails does not hold the expiry back.
+        await legacy('hb_retire_waiting0002', 'waits on');
+        const ref = (await t.get(`/h/${h.id}`, { method: 'POST', body: 'soon expired' })).json().id;
+        await db.exec("UPDATE hook_requests SET expires_at = now() - interval '1 second' WHERE id = $1", [ref]);
+        db.exec = async (q, v) => { if (/SET body = \$3/.test(q)) throw new Error('synthetic'); return real(q, v); };
+        try { assert.strictEqual(await t.ctx.hooks.sweep(), 1, 'the expired one goes'); } finally { db.exec = real; }
+        assert.strictEqual((await t.ctx.hooks.request('hb_retire_waiting0002')).body.toString(), 'waits on', 'the waiting one is kept for a retry');
+        await t.get(`/api/v1/shares/${made.share.id}/hooks/${h.id}`, { as: alex, method: 'DELETE' });
+    });
+
     await check('a share holds at most 1,000 waiting webhooks', async () => {
         const h2 = (await t.get(`/api/v1/shares/${made.share.id}/hooks`, { as: alex, json: { path: '/x/full' } })).json().hook;
         await t.ctx.s.db.exec(`INSERT INTO hook_requests (id, hook_id, method, headers, body, received_at, expires_at, event_id)
@@ -228,6 +267,20 @@ const SECRET = 'hook-delivery-secret-0123456789abcdef';
         assert.strictEqual(got().length, 105, 'every waiting webhook is handed over');
         assert.deepStrictEqual(got().map((x) => JSON.parse(x.body).i), Array.from({ length: 105 }, (_, i) => i), 'oldest first');
         c.stop();
+    });
+
+    await check('closing the share: no waiting body is handed over again, and the sweep drops it; the delivery log stays', async () => {
+        const other = await t.makeShare(alex, { label: 'closing', port: app.port });
+        const h = (await t.get(`/api/v1/shares/${other.share.id}/hooks`, { as: alex, json: { path: '/webhooks/closing' } })).json().hook;
+        const ref = (await t.get(`/h/${h.id}`, { method: 'POST', body: '{"close":1}' })).json().id;
+        await t.ctx.hooks.fail(ref, 503, 'synthetic offline');
+        const env = (await t.ctx.s.db.one("SELECT envelope FROM service_outbox WHERE envelope->'payload'->>'body_ref' = $1", [ref])).envelope;
+        await t.ctx.shares.revoke({ subject: other.share.owner_subject }, other.share.id);
+        assert.strictEqual(await t.ctx.hooks.request(ref), null, 'closed: its body is no one\'s to receive');
+        assert.deepStrictEqual((await deliver(env)).json(), { gone: true });
+        assert.deepStrictEqual(await t.ctx.hooks.retire(), { emptied: 0, dropped: 1 });
+        assert.strictEqual(await t.ctx.s.db.maybe('SELECT id FROM hook_requests WHERE id = $1', [ref]), null);
+        assert.strictEqual(Number(await t.ctx.s.db.value('SELECT count(*)::int FROM hook_deliveries WHERE request_id = $1', [ref])), 1, 'the owner still sees the attempt');
     });
 
     await check('the page: make one with a plain form', async () => {

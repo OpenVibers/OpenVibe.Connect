@@ -13,6 +13,7 @@
  *   request(ref) → the stored request with its hook       settle(ref, status)         fail(ref, status, error)
  *   pending(shareId) → its undelivered refs, oldest first (handed over one at a time when its computer connects)
  *   deliveries(shareId, hookId?) → the owner's delivery log            sweep() → rows removed
+ *   retire() → { emptied, dropped }: bodies no one may receive any more are gone (delivered, or address/share closed)
  */
 const crypto = require('crypto');
 const { ids } = require('openvibe-contracts');
@@ -32,7 +33,8 @@ const DROP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-a
 const DROP_RE = /^(x-forwarded-|x-openvibe-|cf-|x-amz-cf-)/;
 
 // A sealed body starts with this magic; a row written before sealing has no magic and is read as it is until the next
-// sweep seals it.
+// sweep seals it. Retirement is one way: a webhook delivered, expired, or on a removed address or closed share never
+// gets its body back, and the legacy sealing only rewrites a body that is still waiting and still the same bytes.
 const SEAL_MAGIC = Buffer.from('OVC1');
 const SEAL_IV = 12;
 const SEAL_TAG = 16;
@@ -180,9 +182,10 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
     /** The stored request a delivery points at, with its hook and its original arrival time; null when it is gone. */
     async function request(ref) {
         if (!REF_RE.test(String(ref || ''))) return null;
-        const r = await db.maybe(`SELECT r.*, h.share_id, h.local_path, h.status AS hook_status FROM hook_requests r JOIN share_hooks h ON h.id = r.hook_id
+        const r = await db.maybe(`SELECT r.*, h.share_id, h.local_path, h.status AS hook_status, s.status AS share_status
+                                    FROM hook_requests r JOIN share_hooks h ON h.id = r.hook_id JOIN shares s ON s.id = h.share_id
                                    WHERE r.id = $1`, [ref]);
-        if (!r || r.hook_status !== 'active' || r.delivered_at || new Date(r.expires_at).getTime() <= now()) return null;
+        if (!r || r.hook_status !== 'active' || r.share_status !== 'active' || r.delivered_at || new Date(r.expires_at).getTime() <= now()) return null;
         let body;
         try { body = openBody(key, r.hook_id, r.id, r.body).body; }
         catch (err) {
@@ -203,12 +206,12 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
         return rows.map((r) => r.id);
     }
 
-    /** The computer's app answered: the request is delivered (its body is dropped), logged and counted. */
+    /** The computer's app answered: the request is delivered (its body and provider headers are dropped), logged and counted. */
     async function settle(ref, status) {
         let settled = false;
         await s.tx(async (t) => {
             const at = new Date(now()).toISOString();
-            const r = await t.maybe('UPDATE hook_requests SET delivered_at = $2, status = $3, body = \'\'::bytea WHERE id = $1 AND delivered_at IS NULL RETURNING hook_id, method, event_id, received_at', [ref, at, status]);
+            const r = await t.maybe('UPDATE hook_requests SET delivered_at = $2, status = $3, body = \'\'::bytea, headers = \'[]\'::jsonb WHERE id = $1 AND delivered_at IS NULL RETURNING hook_id, method, event_id, received_at', [ref, at, status]);
             if (!r) return;
             const h = await t.maybe('SELECT share_id, owner_subject, local_path FROM share_hooks WHERE id = $1', [r.hook_id]);
             if (!h) return;
@@ -221,9 +224,12 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
         return settled;
     }
 
-    /** The computer's app refused a webhook: the request stays queued for another try, and the owner sees why. */
+    /**
+     * The computer's app refused a webhook: the request stays queued for another try, and the owner sees why. A request
+     * already delivered (the other path settled it meanwhile) is not logged as failed. → whether it was logged
+     */
     async function fail(ref, status, error) {
-        const r = await db.maybe('SELECT hook_id, method, event_id, received_at FROM hook_requests WHERE id = $1', [ref]);
+        const r = await db.maybe('SELECT hook_id, method, event_id, received_at FROM hook_requests WHERE id = $1 AND delivered_at IS NULL', [ref]);
         if (!r) return false;
         const h = await db.maybe('SELECT share_id, owner_subject, local_path FROM share_hooks WHERE id = $1', [r.hook_id]);
         if (!h) return false;
@@ -244,24 +250,51 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
         return rows.map(delivery);
     }
 
-    /** Bodies written before sealing are sealed now, so nothing readable is left at rest. → sealed count */
-    async function sealLegacy() {
-        const rows = await db.many("SELECT id, hook_id, body FROM hook_requests WHERE body <> ''::bytea AND encode(substr(body, 1, 4), 'hex') <> '4f564331'");
-        for (const r of rows) {
-            await db.exec('UPDATE hook_requests SET body = $2 WHERE id = $1', [r.id, sealBody(key, r.hook_id, r.id, Buffer.from(r.body))]);
-        }
-        return rows.length;
+    /**
+     * The authoritative retirement: a delivered webhook keeps no body or provider header, and a waiting one on a removed
+     * address or a closed share is dropped (its delivery-log rows stay). → { emptied, dropped }
+     */
+    async function retire() {
+        const emptied = await db.exec(`UPDATE hook_requests SET body = ''::bytea, headers = '[]'::jsonb
+                                        WHERE delivered_at IS NOT NULL AND (body <> ''::bytea OR headers <> '[]'::jsonb)`);
+        const dropped = await db.exec(`DELETE FROM hook_requests r USING share_hooks h, shares s
+                                        WHERE h.id = r.hook_id AND s.id = h.share_id AND r.delivered_at IS NULL
+                                          AND (h.status <> 'active' OR s.status <> 'active')`);
+        return { emptied, dropped };
     }
 
-    /** Requests and delivery-log rows older than 72 hours go, delivered or not. → removed request count */
+    /**
+     * Bodies written before sealing are sealed now, so nothing readable is left at rest. Only a webhook still waiting
+     * (not delivered, not expired, its address and share open) is sealed, and only if its body is still the bytes read:
+     * a settle, removal or expiry in between wins. → sealed count
+     */
+    async function sealLegacy() {
+        const eligible = `r.delivered_at IS NULL AND r.expires_at > $1 AND r.body <> ''::bytea
+                          AND EXISTS (SELECT 1 FROM share_hooks h JOIN shares s ON s.id = h.share_id WHERE h.id = r.hook_id AND h.status = 'active' AND s.status = 'active')`;
+        const rows = await db.many(`SELECT r.id, r.hook_id, r.body FROM hook_requests r
+                                     WHERE ${eligible} AND encode(substr(r.body, 1, 4), 'hex') <> '4f564331' ORDER BY r.seq LIMIT ${MAX_WAITING}`, [new Date(now()).toISOString()]);
+        let n = 0;
+        for (const r of rows) {
+            const old = Buffer.from(r.body);
+            n += await db.exec(`UPDATE hook_requests r SET body = $3 WHERE r.id = $2 AND r.body = $4 AND ${eligible}`,
+                [new Date(now()).toISOString(), r.id, sealBody(key, r.hook_id, r.id, old), old]);
+        }
+        return n;
+    }
+
+    /**
+     * Requests and delivery-log rows older than 72 hours go, delivered or not; retirement and expiry run first, so a
+     * failing legacy sealing never holds them back. → removed request count
+     */
     async function sweep() {
-        await sealLegacy();
+        await retire();
         await db.exec('DELETE FROM hook_deliveries WHERE created_at <= $1', [new Date(now() - KEEP_MS).toISOString()]);
         const r = await db.many('DELETE FROM hook_requests WHERE expires_at <= $1 RETURNING id', [new Date(now()).toISOString()]);
+        try { await sealLegacy(); } catch (err) { log.warn('[OpenVibe.Connect] legacy webhook sealing failed:', err && err.message); }
         return r.length;
     }
 
-    return { get, list, create, remove, receive, request, pending, settle, fail, deliveries, sealLegacy, sweep, KEEP_MS, MAX_BODY, MAX_WAITING };
+    return { get, list, create, remove, receive, request, pending, settle, fail, deliveries, retire, sealLegacy, sweep, KEEP_MS, MAX_BODY, MAX_WAITING };
 }
 
 module.exports = { createHooks, HookError, keepHeaders, bodyKey, HOOK_ID, METHODS, MAX_BODY, MAX_WAITING, KEEP_MS };
