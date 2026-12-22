@@ -420,6 +420,52 @@ const SECRET = 'hook-delivery-secret-0123456789abcdef';
         await t.get(`/api/v1/shares/${brief.share.id}/hooks/${h.id}`, { as: alex, method: 'DELETE' });
     });
 
+    await check('the owner\'s deadline is decided at the commit itself: past it by then, 410 with no row, event or counter, even when every earlier check passed', async () => {
+        const H = 3600_000;
+        const db = t.ctx.s.db;
+        const brief = await t.makeShare(alex, { label: 'commit', port: app.port });
+        const h = (await t.get(`/api/v1/shares/${brief.share.id}/hooks`, { as: alex, json: { path: '/webhooks/commit' } })).json().hook;
+        const state = async () => {
+            const view = await t.ctx.hooks.get(h.id);
+            return {
+                rows: Number(await db.value('SELECT count(*)::int FROM hook_requests WHERE hook_id = $1', [h.id])),
+                events: Number(await db.value("SELECT count(*)::int FROM service_outbox WHERE envelope->'payload'->>'hook_id' = $1", [h.id])),
+                counter: view.received,
+                last: view.last_received_at,
+            };
+        };
+        // The share's deadline passed a second ago by the clock it is set and swept by. Connect's last reading of its own
+        // clock is an hour behind that: the time between its last check and the commit, made long. Every check before
+        // the commit (the route's, receive()'s early and late ones) sees the deadline ahead.
+        await db.exec("UPDATE shares SET expires_at = now() - interval '1 second' WHERE id = $1", [brief.share.id]);
+        const before = await state();
+        skew = -H;
+        try {
+            const r = await t.get(`/h/${h.id}`, { method: 'POST', body: '{"commit":1}' });
+            assert.strictEqual(r.status, 410, `past the deadline at the commit: refused, not acknowledged: ${r.text}`);
+            assert.strictEqual(r.json().error, 'gone');
+            assert.deepStrictEqual(await state(), before, 'no row, no event, no counter or last-received change');
+            const fresh = await t.ctx.hooks.get(h.id);
+            await assert.rejects(t.ctx.hooks.receive(fresh, { method: 'POST', headers: {}, body: '{"commit":2}' }), (e) => e.status === 410 && e.code === 'gone');
+            assert.deepStrictEqual(await state(), before, 'and none through receive() either');
+            // Before the deadline at the commit: taken, dated by its arrival as Connect saw it, not by the commit.
+            await db.exec("UPDATE shares SET expires_at = now() + interval '1 hour' WHERE id = $1", [brief.share.id]);
+            const sent = Date.now() + skew;
+            const ok = await t.get(`/h/${h.id}`, { method: 'POST', body: '{"commit":3}' });
+            assert.strictEqual(ok.status, 202, ok.text);
+            const row = await db.one('SELECT received_at, expires_at FROM hook_requests WHERE id = $1', [ok.json().id]);
+            const arrived = new Date(row.received_at).getTime();
+            assert.ok(arrived >= sent && arrived < sent + 10 * 60_000, 'the arrival is Connect\'s, as it came in');
+            assert.strictEqual(new Date(row.expires_at).getTime(), arrived + 72 * H, 'its 72 hours run from the arrival');
+            const after = await state();
+            assert.deepStrictEqual([after.rows, after.events, after.counter], [1, 1, before.counter + 1]);
+            assert.strictEqual(Date.parse(after.last), arrived);
+        } finally {
+            skew = 0;
+            await t.ctx.shares.revoke({ subject: brief.share.owner_subject }, brief.share.id);
+        }
+    });
+
     await check('a deadline crossed between the lookup and the handoff holds the webhook back, on Events\' path and on connect', async () => {
         const db = t.ctx.s.db;
         const brief = await t.makeShare(alex, { label: 'handoff', port: app.port });

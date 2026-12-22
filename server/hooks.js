@@ -88,6 +88,16 @@ function keepHeaders(headers) {
     return out;
 }
 
+// The commit-time admission check's refusals (migrations/0020_hook_admission.sql) → what the provider is told.
+const ADMISSION = {
+    OVH04: () => new HookError(404, 'not_found', 'No webhook address here.'),
+    OVH10: () => new HookError(410, 'gone', 'The share this address served is closed.'),
+};
+function admissionRefusal(err) {
+    const code = err && (err.code || (err.cause && err.cause.code));
+    return Object.prototype.hasOwnProperty.call(ADMISSION, code) ? ADMISSION[code]() : null;
+}
+
 function createHooks(s, { config, outbox = null, now = () => Date.now(), log = console } = {}) {
     const { db } = s;
     const base = config.baseUrl;
@@ -169,6 +179,10 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
             if (at.getTime() + KEEP_MS <= now()) return new HookError(503, 'unavailable', 'Try again shortly.');
             return null;
         };
+        // The database has the last word, at the commit itself: a deferred check (migrations/0020_hook_admission.sql)
+        // reads the address, the share and its deadline by the database's clock as the transaction commits, so a
+        // deadline crossed after the last check here still aborts the commit and is answered like the checks below.
+        // 202 is given only once that commit has succeeded.
         await s.tx(async (t) => {
             // One row lock per share makes the queue cap exact while two providers post at once.
             await t.exec('SELECT id FROM shares WHERE id = $1 FOR UPDATE', [hook.share_id]);
@@ -198,7 +212,7 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
             // and the event together. The arrival time stays the provider's, as it came in.
             const late = refusal(cur);
             if (late) throw late;
-        });
+        }).catch((err) => { throw admissionRefusal(err) || err; });
         if (outbox && outbox.kick) outbox.kick().catch(() => {});
         return { ref };
     }
