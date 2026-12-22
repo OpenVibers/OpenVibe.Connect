@@ -21,16 +21,22 @@ function createServiceReadiness({ s, config, valkey = null, release = null, tunn
                 },
             },
             { name: 'valkey', required: false, check: async () => (valkey ? valkey.ready() : { skipped: 'VALKEY_URL not set: per-caller limits count in this process only' }) },
-            // Where a share's requests per minute and an owner's bytes per day are counted: run one process unless shared.
-            // Shared is reported only while Valkey answers; when it fails, the limits count in this process (a fail).
+            // Where a share's requests per minute and an owner's bytes per day are counted, per counter and as of the
+            // answer: run one process unless shared. 'ok' only when Valkey answers and no counter counts here.
             {
                 name: 'share_limits', required: false,
                 check: async () => {
                     if (!limits || limits.scope !== 'shared') return { skipped: 'CONNECT_SHARED_LIMITS off: share limits count in this process only (one process)' };
+                    let ping;
+                    try { ping = valkey ? await valkey.ready() : null; } catch { ping = null; }
+                    // Read after the ping: a counter may have failed while it was on its way.
                     const st = limits.status();
-                    if (st.counting !== 'shared') return { ok: false, error: `Valkey failed (since ${st.since}): share limits count in this process only`, detail: st };
-                    const ping = valkey ? await valkey.ready() : { ok: false };
-                    if (!ping || !ping.ok) return { ok: false, error: 'Valkey does not answer: share limits count in this process only', detail: { ...st, counting: 'process' } };
+                    if (st.counting === 'process') {
+                        const which = Object.keys(st.counters).filter((n) => st.counters[n].counting === 'process').join(', ');
+                        return { ok: false, error: `Valkey failed (${which}, since ${st.since}): share limits count in this process only`, detail: st };
+                    }
+                    // No counter has failed yet, so where the next one counts is not known: say so, not "process".
+                    if (!ping || !ping.ok) return { ok: false, error: 'Valkey does not answer: share limits count in this process only once a call fails', detail: { ...st, counting: 'unverified', valkey: 'no answer' } };
                     return { ok: true, detail: st };
                 },
             },
