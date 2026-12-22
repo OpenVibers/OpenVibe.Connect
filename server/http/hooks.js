@@ -18,6 +18,7 @@ const PER_HOOK_MINUTE = 120;
 
 function createHookRoutes(ctx) {
     const { config, hooks, shares, proxy, log } = ctx;
+    const now = (ctx.s && ctx.s.now) || (() => Date.now());
     const r = express.Router();
     const counts = new Map();   // hook id → { minute, n }
 
@@ -35,7 +36,9 @@ function createHookRoutes(ctx) {
         const hook = await hooks.get(req.params.id);
         if (!hook || hook.status !== 'active') return answer(res, 404, { error: 'not_found', detail: 'No webhook address here.' });
         const share = await shares.get(hook.share_id);
-        if (!share || share.status !== 'active') return answer(res, 410, { error: 'gone', detail: 'The share this address served is closed.' });
+        // Its time is up: closed now, even before the sweep marks it (receive() checks all of this again, last, before it commits).
+        const ended = share && share.expires_at && Date.parse(share.expires_at) <= now();
+        if (!share || share.status !== 'active' || ended) return answer(res, 410, { error: 'gone', detail: 'The share this address served is closed.' });
         if (tooMany(hook.id)) return answer(res.set('Retry-After', '60'), 429, { error: 'rate_limited', detail: `At most ${PER_HOOK_MINUTE} webhooks a minute to one address.` });
         try {
             const { ref } = await hooks.receive(hook, { method: req.method, headers: req.headers, body: Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0) });
@@ -43,6 +46,7 @@ function createHookRoutes(ctx) {
         } catch (err) {
             if (err instanceof HookError) {
                 if (err.code === 'hook.queue_full') res.set('Retry-After', '300');
+                else if (err.status === 503) res.set('Retry-After', '30');
                 return answer(res, err.status, { error: err.code, detail: err.message });
             }
             log.warn('[OpenVibe.Connect] webhook not kept:', err && err.message);
@@ -64,13 +68,19 @@ function createHookRoutes(ctx) {
         if (!stored) return res.status(200).json({ gone: true });
         const share = await shares.get(stored.shareId);
         if (!share || share.status !== 'active') return res.status(200).json({ gone: true });
-        const out = await proxy.deliverHook(share, { method: stored.method, path: stored.path, headers: stored.headers, body: stored.body, hookId: stored.hookId, eventId: e.event_id, receivedAt: stored.receivedAt });
+        // The share lookup awaited: read the request, its address, its share and both deadlines again just before the
+        // handoff, and let the handoff check the clock against them in the same turn as it sends.
+        const until = await hooks.live(stored.ref);
+        if (until == null) return res.status(200).json({ gone: true });
+        const out = await proxy.deliverHook(share, { method: stored.method, path: stored.path, headers: stored.headers, body: stored.body, hookId: stored.hookId, eventId: e.event_id, receivedAt: stored.receivedAt, until });
+        if (out.gone) return res.status(200).json({ gone: true });
         if (out.offline) return res.status(503).set('Retry-After', '300').json({ waiting: 'the computer is not connected' });
         if (!out.status || out.status >= 500) {
             await hooks.fail(stored.ref, out.status || null, out.error || `the app answered ${out.status}`);
             return res.status(503).json({ retry: out.error || `the app answered ${out.status}` });
         }
-        await hooks.settle(stored.ref, out.status);
+        // false: the other path settled it (or it was retired) meanwhile; say so rather than count it twice.
+        if (!(await hooks.settle(stored.ref, out.status))) return res.status(200).json({ delivered: true, status: out.status, settled: false });
         return res.status(200).json({ delivered: true, status: out.status });
     });
 

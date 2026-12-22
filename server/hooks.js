@@ -11,8 +11,11 @@
  *   create(owner, share, { path, label }) → hook          list(shareId) → hooks       remove(owner, id)
  *   get(id)                                                receive(hook, { method, headers, body }) → { ref }
  *   request(ref) → the stored request with its hook       settle(ref, status)         fail(ref, status, error)
+ *   live(ref) → until when it may still be handed over (ms), or null: read again right before the handoff
  *   pending(shareId) → its undelivered refs, oldest first (handed over one at a time when its computer connects)
  *   deliveries(shareId, hookId?) → the owner's delivery log            sweep() → rows removed
+ *   retire() → { emptied, dropped }: bodies no one may receive any more are gone (delivered, address/share closed or
+ *   past the share's deadline)
  */
 const crypto = require('crypto');
 const { ids } = require('openvibe-contracts');
@@ -32,7 +35,8 @@ const DROP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-a
 const DROP_RE = /^(x-forwarded-|x-openvibe-|cf-|x-amz-cf-)/;
 
 // A sealed body starts with this magic; a row written before sealing has no magic and is read as it is until the next
-// sweep seals it.
+// sweep seals it. Retirement is one way: a webhook delivered, expired, or on a removed address or closed share never
+// gets its body back, and the legacy sealing only rewrites a body that is still waiting and still the same bytes.
 const SEAL_MAGIC = Buffer.from('OVC1');
 const SEAL_IV = 12;
 const SEAL_TAG = 16;
@@ -82,6 +86,16 @@ function keepHeaders(headers) {
         if (out.length >= 40) break;
     }
     return out;
+}
+
+// The commit-time admission check's refusals (migrations/0020_hook_admission.sql) → what the provider is told.
+const ADMISSION = {
+    OVH04: () => new HookError(404, 'not_found', 'No webhook address here.'),
+    OVH10: () => new HookError(410, 'gone', 'The share this address served is closed.'),
+};
+function admissionRefusal(err) {
+    const code = err && (err.code || (err.cause && err.cause.code));
+    return Object.prototype.hasOwnProperty.call(ADMISSION, code) ? ADMISSION[code]() : null;
 }
 
 function createHooks(s, { config, outbox = null, now = () => Date.now(), log = console } = {}) {
@@ -155,9 +169,30 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
         // the webhook reaches it (handed over on connect, or Events' retry).
         const eventId = ids.newId('event');
         const sealed = sealBody(key, hook.id, ref, buf);
+        // Admission takes what deliverableUntil() hands over: an open address on an open share, before the share's
+        // deadline and before this webhook's own 72 hours. A webhook no one may receive is refused, never answered 202.
+        const refusal = (cur) => {
+            if (!cur || cur.hook_status !== 'active') return new HookError(404, 'not_found', 'No webhook address here.');
+            if (cur.share_status !== 'active' || (cur.share_expires_at && new Date(cur.share_expires_at).getTime() <= now())) {
+                return new HookError(410, 'gone', 'The share this address served is closed.');
+            }
+            if (at.getTime() + KEEP_MS <= now()) return new HookError(503, 'unavailable', 'Try again shortly.');
+            return null;
+        };
+        // The database has the last word, at the commit itself: a deferred check (migrations/0020_hook_admission.sql)
+        // reads the address, the share and its deadline by the database's clock as the transaction commits, so a
+        // deadline crossed after the last check here still aborts the commit and is answered like the checks below.
+        // 202 is given only once that commit has succeeded.
         await s.tx(async (t) => {
             // One row lock per share makes the queue cap exact while two providers post at once.
             await t.exec('SELECT id FROM shares WHERE id = $1 FOR UPDATE', [hook.share_id]);
+            // Under that lock the address, the share and its deadline are read again (the caller's copies may be stale):
+            // a webhook arriving as the address is removed, the share closes or its time is up is refused, never
+            // answered 202 and then dropped by the retirement. The address row is held so a removal waits for this commit.
+            const cur = await t.maybe(`SELECT h.status AS hook_status, s.status AS share_status, s.expires_at AS share_expires_at
+                                         FROM share_hooks h JOIN shares s ON s.id = h.share_id WHERE h.id = $1 AND h.share_id = $2 FOR SHARE OF h`, [hook.id, hook.share_id]);
+            const early = refusal(cur);
+            if (early) throw early;
             const q = await t.one(`SELECT count(*)::int AS n FROM hook_requests r JOIN share_hooks h ON h.id = r.hook_id
                                     WHERE h.share_id = $1 AND r.delivered_at IS NULL AND r.expires_at > $2`, [hook.share_id, at.toISOString()]);
             if (q.n >= MAX_WAITING) throw new HookError(429, 'hook.queue_full', `This share is holding ${MAX_WAITING} webhooks already; they go to the computer first.`);
@@ -172,24 +207,54 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
                     payload: { hook_id: hook.id, share_id: hook.share_id, body_ref: ref, method, size: buf.length, content_type: contentType ? String(contentType).slice(0, 200) : null, received_at: at.toISOString() },
                 });
             }
-        });
+            // The clock moved while the body was queued: checked again as the last step before the commit (the locks keep
+            // the address and the share as read), so a deadline crossed during intake rolls back the row, the counter
+            // and the event together. The arrival time stays the provider's, as it came in.
+            const late = refusal(cur);
+            if (late) throw late;
+        }).catch((err) => { throw admissionRefusal(err) || err; });
         if (outbox && outbox.kick) outbox.kick().catch(() => {});
         return { ref };
     }
 
-    /** The stored request a delivery points at, with its hook and its original arrival time; null when it is gone. */
+    /**
+     * Until when a stored webhook may be handed over (ms): the earlier of its own 72 hours and its share's deadline, which
+     * closes the share at once (the address answers 410), before the sweep marks it revoked. null when it may not be
+     * any more: delivered, its address removed, its share closed, or either time up.
+     */
+    function deliverableUntil(r) {
+        if (!r || r.hook_status !== 'active' || r.share_status !== 'active' || r.delivered_at) return null;
+        let until = new Date(r.expires_at).getTime();
+        if (r.share_expires_at) until = Math.min(until, new Date(r.share_expires_at).getTime());
+        return until > now() ? until : null;
+    }
+    const STATE = `FROM hook_requests r JOIN share_hooks h ON h.id = r.hook_id JOIN shares s ON s.id = h.share_id WHERE r.id = $1`;
+
+    /**
+     * The stored request a delivery points at, with its hook, its original arrival time and until when it may be handed
+     * over (pass it to the handoff, which checks the clock again); null when it is gone.
+     */
     async function request(ref) {
         if (!REF_RE.test(String(ref || ''))) return null;
-        const r = await db.maybe(`SELECT r.*, h.share_id, h.local_path, h.status AS hook_status FROM hook_requests r JOIN share_hooks h ON h.id = r.hook_id
-                                   WHERE r.id = $1`, [ref]);
-        if (!r || r.hook_status !== 'active' || r.delivered_at || new Date(r.expires_at).getTime() <= now()) return null;
+        const r = await db.maybe(`SELECT r.*, h.share_id, h.local_path, h.status AS hook_status, s.status AS share_status, s.expires_at AS share_expires_at ${STATE}`, [ref]);
+        const until = deliverableUntil(r);
+        if (until == null) return null;
         let body;
         try { body = openBody(key, r.hook_id, r.id, r.body).body; }
         catch (err) {
             log.warn('[OpenVibe.Connect] a webhook body cannot be opened:', err && err.message);
             return null;
         }
-        return { ref: r.id, hookId: r.hook_id, shareId: r.share_id, path: r.local_path, method: r.method, headers: Array.isArray(r.headers) ? r.headers : [], body, eventId: r.event_id || null, receivedAt: iso(r.received_at) };
+        return { ref: r.id, hookId: r.hook_id, shareId: r.share_id, path: r.local_path, method: r.method, headers: Array.isArray(r.headers) ? r.headers : [], body, eventId: r.event_id || null, receivedAt: iso(r.received_at), until };
+    }
+
+    /**
+     * The final recheck before a handoff that awaited something since request(): the request, its address, its share
+     * and both deadlines as they are now. → until when it may be handed over (ms), or null when it may not
+     */
+    async function live(ref) {
+        if (!REF_RE.test(String(ref || ''))) return null;
+        return deliverableUntil(await db.maybe(`SELECT r.expires_at, r.delivered_at, h.status AS hook_status, s.status AS share_status, s.expires_at AS share_expires_at ${STATE}`, [ref]));
     }
 
     /**
@@ -203,37 +268,48 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
         return rows.map((r) => r.id);
     }
 
-    /** The computer's app answered: the request is delivered (its body is dropped), logged and counted. */
+    /**
+     * The computer's app answered: the request is delivered (its body and provider headers are dropped), logged and
+     * counted. The receipt keeps the provider's arrival time apart from this attempt's time, which orders the log and
+     * starts its 72 hours.
+     */
     async function settle(ref, status) {
         let settled = false;
         await s.tx(async (t) => {
             const at = new Date(now()).toISOString();
-            const r = await t.maybe('UPDATE hook_requests SET delivered_at = $2, status = $3, body = \'\'::bytea WHERE id = $1 AND delivered_at IS NULL RETURNING hook_id, method, event_id, received_at', [ref, at, status]);
+            const r = await t.maybe('UPDATE hook_requests SET delivered_at = $2, status = $3, body = \'\'::bytea, headers = \'[]\'::jsonb WHERE id = $1 AND delivered_at IS NULL RETURNING hook_id, method, event_id, received_at', [ref, at, status]);
             if (!r) return;
             const h = await t.maybe('SELECT share_id, owner_subject, local_path FROM share_hooks WHERE id = $1', [r.hook_id]);
             if (!h) return;
             await t.exec(`INSERT INTO hook_deliveries (share_id, hook_id, owner_subject, request_id, event_id, method, path, status, received_at, delivered_at, created_at)
-                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $9)`,
-                [h.share_id, r.hook_id, h.owner_subject, ref, r.event_id || null, r.method, h.local_path, status, r.received_at || at]);
+                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)`,
+                [h.share_id, r.hook_id, h.owner_subject, ref, r.event_id || null, r.method, h.local_path, status, r.received_at || at, at]);
             await t.exec('UPDATE share_hooks SET delivered = delivered + 1, last_delivered_at = $2, last_status = $3 WHERE id = $1', [r.hook_id, at, status]);
             settled = true;
         });
         return settled;
     }
 
-    /** The computer's app refused a webhook: the request stays queued for another try, and the owner sees why. */
+    /**
+     * The computer's app refused a webhook: the request stays queued for another try, and the owner sees why. A request
+     * already delivered (the other path settled it meanwhile) is not logged as failed. The check and the writes are one
+     * transaction holding the request's row, so a settle on the other path waits for it and its status is the latest.
+     * Like settle, the receipt is dated by this attempt, not by the provider's arrival. → whether it was logged
+     */
     async function fail(ref, status, error) {
-        const r = await db.maybe('SELECT hook_id, method, event_id, received_at FROM hook_requests WHERE id = $1', [ref]);
-        if (!r) return false;
-        const h = await db.maybe('SELECT share_id, owner_subject, local_path FROM share_hooks WHERE id = $1', [r.hook_id]);
-        if (!h) return false;
-        const at = new Date(now()).toISOString();
-        const why = String(error || '').slice(0, 200) || `the app answered ${status || 'nothing'}`;
-        await db.exec(`INSERT INTO hook_deliveries (share_id, hook_id, owner_subject, request_id, event_id, method, path, status, error, received_at, created_at)
-                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)`,
-            [h.share_id, r.hook_id, h.owner_subject, ref, r.event_id || null, r.method, h.local_path, status || null, why, r.received_at || at]);
-        await db.exec('UPDATE share_hooks SET last_status = $2 WHERE id = $1', [r.hook_id, status || null]);
-        return true;
+        return s.tx(async (t) => {
+            const r = await t.maybe('SELECT hook_id, method, event_id, received_at FROM hook_requests WHERE id = $1 AND delivered_at IS NULL FOR UPDATE', [ref]);
+            if (!r) return false;
+            const h = await t.maybe('SELECT share_id, owner_subject, local_path FROM share_hooks WHERE id = $1', [r.hook_id]);
+            if (!h) return false;
+            const at = new Date(now()).toISOString();
+            const why = String(error || '').slice(0, 200) || `the app answered ${status || 'nothing'}`;
+            await t.exec(`INSERT INTO hook_deliveries (share_id, hook_id, owner_subject, request_id, event_id, method, path, status, error, received_at, created_at)
+                          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+                [h.share_id, r.hook_id, h.owner_subject, ref, r.event_id || null, r.method, h.local_path, status || null, why, r.received_at || at, at]);
+            await t.exec('UPDATE share_hooks SET last_status = $2 WHERE id = $1', [r.hook_id, status || null]);
+            return true;
+        });
     }
 
     /** The owner's delivery log, newest first: what arrived, what the app answered, and when. */
@@ -244,24 +320,53 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
         return rows.map(delivery);
     }
 
-    /** Bodies written before sealing are sealed now, so nothing readable is left at rest. → sealed count */
-    async function sealLegacy() {
-        const rows = await db.many("SELECT id, hook_id, body FROM hook_requests WHERE body <> ''::bytea AND encode(substr(body, 1, 4), 'hex') <> '4f564331'");
-        for (const r of rows) {
-            await db.exec('UPDATE hook_requests SET body = $2 WHERE id = $1', [r.id, sealBody(key, r.hook_id, r.id, Buffer.from(r.body))]);
-        }
-        return rows.length;
+    /**
+     * The authoritative retirement: a delivered webhook keeps no body or provider header, and a waiting one on a removed
+     * address, a closed share or a share past its deadline is dropped (its delivery-log rows stay). → { emptied, dropped }
+     */
+    async function retire() {
+        const emptied = await db.exec(`UPDATE hook_requests SET body = ''::bytea, headers = '[]'::jsonb
+                                        WHERE delivered_at IS NOT NULL AND (body <> ''::bytea OR headers <> '[]'::jsonb)`);
+        const dropped = await db.exec(`DELETE FROM hook_requests r USING share_hooks h, shares s
+                                        WHERE h.id = r.hook_id AND s.id = h.share_id AND r.delivered_at IS NULL
+                                          AND (h.status <> 'active' OR s.status <> 'active' OR (s.expires_at IS NOT NULL AND s.expires_at <= $1))`,
+                                      [new Date(now()).toISOString()]);
+        return { emptied, dropped };
     }
 
-    /** Requests and delivery-log rows older than 72 hours go, delivered or not. → removed request count */
+    /**
+     * Bodies written before sealing are sealed now, so nothing readable is left at rest. Only a webhook still waiting
+     * (not delivered, not expired, its address and share open, before the share's deadline) is sealed, and only if its
+     * body is still the bytes read: a settle, removal or expiry in between wins. → sealed count
+     */
+    async function sealLegacy() {
+        const eligible = `r.delivered_at IS NULL AND r.expires_at > $1 AND r.body <> ''::bytea
+                          AND EXISTS (SELECT 1 FROM share_hooks h JOIN shares s ON s.id = h.share_id WHERE h.id = r.hook_id AND h.status = 'active' AND s.status = 'active'
+                                        AND (s.expires_at IS NULL OR s.expires_at > $1))`;
+        const rows = await db.many(`SELECT r.id, r.hook_id, r.body FROM hook_requests r
+                                     WHERE ${eligible} AND encode(substr(r.body, 1, 4), 'hex') <> '4f564331' ORDER BY r.seq LIMIT ${MAX_WAITING}`, [new Date(now()).toISOString()]);
+        let n = 0;
+        for (const r of rows) {
+            const old = Buffer.from(r.body);
+            n += await db.exec(`UPDATE hook_requests r SET body = $3 WHERE r.id = $2 AND r.body = $4 AND ${eligible}`,
+                [new Date(now()).toISOString(), r.id, sealBody(key, r.hook_id, r.id, old), old]);
+        }
+        return n;
+    }
+
+    /**
+     * Requests older than 72 hours go, delivered or not, and delivery-log rows 72 hours after their attempt; retirement and expiry run first, so a
+     * failing legacy sealing never holds them back. → removed request count
+     */
     async function sweep() {
-        await sealLegacy();
+        await retire();
         await db.exec('DELETE FROM hook_deliveries WHERE created_at <= $1', [new Date(now() - KEEP_MS).toISOString()]);
         const r = await db.many('DELETE FROM hook_requests WHERE expires_at <= $1 RETURNING id', [new Date(now()).toISOString()]);
+        try { await sealLegacy(); } catch (err) { log.warn('[OpenVibe.Connect] legacy webhook sealing failed:', err && err.message); }
         return r.length;
     }
 
-    return { get, list, create, remove, receive, request, pending, settle, fail, deliveries, sealLegacy, sweep, KEEP_MS, MAX_BODY, MAX_WAITING };
+    return { get, list, create, remove, receive, request, live, pending, settle, fail, deliveries, retire, sealLegacy, sweep, KEEP_MS, MAX_BODY, MAX_WAITING };
 }
 
 module.exports = { createHooks, HookError, keepHeaders, bodyKey, HOOK_ID, METHODS, MAX_BODY, MAX_WAITING, KEEP_MS };
