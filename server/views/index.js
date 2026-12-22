@@ -117,7 +117,7 @@ ${modeChoices(values.mode || 'owner', staff)}
 </fieldset>
 <label class="cn-field"><span>People (for "the people you name")</span><input name="named" maxlength="2000" value="${esc(values.named || '')}" placeholder="sam, riley" autocapitalize="none" autocomplete="off" spellcheck="false"><small>OpenVibe usernames, separated by commas</small></label>
 <button class="cn-btn" type="submit">${kit.icon('plus')} Make the share</button>
-<p class="cn-fine">Every visitor signs in with OpenVibe first. Public shares, open to anyone, come once the abuse check is in. Seen a share that tricks people? <a href="/report">Report it</a>.</p>
+<p class="cn-fine">Every visitor signs in with OpenVibe first. Public shares, open to anyone, come once the abuse check is in. Seen a share that tricks people? <a href="/report">Report it</a>, or read <a href="/rules">the rules</a>.</p>
 </form>`;
 }
 
@@ -172,6 +172,7 @@ function home({ viewer, shares = [], connectedIds = new Set(), stats = {}, baseU
                 html: picker(),
             },
         ],
+        html: '<section class="sc-sec cn-home-rules" aria-labelledby="cn-home-rules-h"><h2 id="cn-home-rules-h">Rules and reports</h2><p>A person on OpenVibe staff reads every report about a share. <a href="/report">Report a share</a>, or read <a href="/rules">the rules and how reports are handled</a>.</p></section>',
         dev: {
             title: 'For developers',
             lede: 'The share page is also an API, with your OpenVibe token. Your app receives X-OpenVibe-User and X-OpenVibe-Subject on every request, and never the gate\'s own cookie.',
@@ -442,7 +443,7 @@ function grantDenied({ share, viewer, ownerLabel }) {
 function reportForm({ host = '', values = {}, error = null, reasons = {}, signedIn = false } = {}) {
     const picked = values.reason || '';
     return `<div class="cn-wrap cn-page cn-narrow"><header class="cn-head"><h1>Report a share</h1>
-<p>Tell OpenVibe about a share that tricks people, spreads harm or breaks the law. Staff read every report and can close the share. Its owner is not told who reported it.</p></header>
+<p>Tell OpenVibe about a share that tricks people, spreads harm or breaks the law. Staff read every report and can close the share. Its owner is not told who reported it. Read <a href="/rules">the rules</a>.</p></header>
 ${error ? `<p class="cn-error" role="alert">${esc(error)}</p>` : ''}
 <form class="cn-form" method="post" action="/report">
 <label class="cn-field"><span>The share's address</span><input name="host" required maxlength="200" value="${esc(values.host || host)}" placeholder="name--someone.openvibe.link" autocapitalize="none" autocomplete="off" spellcheck="false"></label>
@@ -453,6 +454,32 @@ ${Object.entries(reasons).map(([k, v]) => `<label><input type="radio" name="reas
 <button class="cn-btn" type="submit">${kit.icon('flag')} Send the report</button>
 <p class="cn-fine">${signedIn ? 'The report keeps your OpenVibe account so staff can follow up; your address is never stored.' : 'Nothing about you is stored with the report: no account, no address.'} A copyright claim also goes through <a href="/dmca">the DMCA page</a>.</p>
 </form></div>`;
+}
+
+/**
+ * The rules for shares and how reports are handled, in public (plan 111). Every sentence matches the code: the
+ * reasons are REPORT_REASONS, the limit is pages.js' overReports, the probe only files (server/probe.js), and only
+ * staff close or dismiss (shares.handleReport). The addresses come from openvibe-shared/legal. It promises nothing
+ * that is not in place: public shares stay off until the owner's launch steps are done.
+ */
+function rulesPage({ reasons = {}, contactEmail, copyrightEmail, domain } = {}) {
+    const mail = (a) => `<a href="mailto:${esc(a)}">${esc(a)}</a>`;
+    return `<div class="cn-wrap cn-page cn-narrow cn-rules"><header class="cn-head"><h1>Rules and reports</h1>
+<p>What a share may not be used for, how to report one, and who decides.</p></header>
+<section aria-labelledby="cn-rules-no"><h2 id="cn-rules-no">What gets a share closed</h2>
+<ul>${Object.entries(reasons).filter(([k]) => k !== 'other').map(([, v]) => `<li>${esc(v)}</li>`).join('')}</ul>
+<p>The OpenVibe <a href="/terms">terms</a> apply to every share as well.</p></section>
+<section aria-labelledby="cn-rules-report"><h2 id="cn-rules-report">Report a share</h2>
+<p><a class="cn-btn" href="/report">${kit.icon('flag')} Report a share</a></p>
+<p>Or write to ${mail(contactEmail)} with the share's address (it ends in .${esc(domain)}). Copyright claims go to ${mail(copyrightEmail)}, as the <a href="/dmca">DMCA page</a> says.</p>
+<p>The form takes five reports an hour from one address. Your address is never stored. If you are signed in, the report keeps your account so staff can follow up. The share's owner is not told who reported it.</p></section>
+<section aria-labelledby="cn-rules-who"><h2 id="cn-rules-who">Who decides</h2>
+<ul><li>A person on OpenVibe staff reads every report and either closes the share or dismisses the report.</li>
+<li>A closed share stops at once. Its address says it was closed after a report.</li>
+<li>Connect checks a share's front page at most once a day. If it looks like a trap for passwords, cards or wallet phrases, it files a report. It never closes a share by itself.</li>
+<li>Think we got it wrong? Write to ${mail(contactEmail)} and a person will look again.</li></ul></section>
+<section aria-labelledby="cn-rules-public"><h2 id="cn-rules-public">Public shares</h2>
+<p>There are none yet. Every visitor signs in with OpenVibe first. Public shares stay off until the owner's launch steps are done, including the Public Suffix List entry for ${esc(domain)}.</p></section></div>`;
 }
 
 /** The staff queue (CON-9 v0): open reports, newest first; close the share or dismiss the report. */
@@ -471,4 +498,4 @@ function message({ title, text, link = null }) {
 
 function notFound() { return message({ title: 'Not found', text: 'There is no page here.', link: { href: '/', label: 'OpenVibe Connect' } }); }
 
-module.exports = { home, yourShares, sharePage, grantDenied, oauthConsent, reportForm, reportsAdmin, message, notFound, MODE_TEXT, fmtBytes, ago, until, requestRow, size };
+module.exports = { home, yourShares, sharePage, grantDenied, oauthConsent, reportForm, rulesPage, reportsAdmin, message, notFound, MODE_TEXT, fmtBytes, ago, until, requestRow, size };

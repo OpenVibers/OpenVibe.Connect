@@ -222,3 +222,10 @@
 }
 /* Task 83 (12-16): signed-out home clears the fixed bottom bar on phones (#1516, #1779). */
 @media (max-width: 640px) { .cn-wrap { padding-bottom: 104px; } }
+/* The rules page (plan 111) */
+.cn-rules section { display: grid; gap: 10px; }
+.cn-rules section > * { margin: 0; }
+.cn-rules ul { padding-left: 1.2em; display: grid; gap: 6px; }
+.cn-rules a:not(.cn-btn) { color: var(--room-strong); overflow-wrap: anywhere; }
+.cn-home-rules p { margin: 0; color: var(--ovk-muted); }
+.cn-home-rules a { color: var(--room-strong); }
