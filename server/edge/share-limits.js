@@ -10,17 +10,23 @@
  *   sync()             settle this process's counts now      stop()   the last settle
  *   status()           where each counter counts now, for readiness:
  *                      { scope, counting, failures, since, counters: { requests, bytes } }, each counter
- *                      { counting: 'shared' | 'process' | 'unverified', failures, since }
+ *                      { counting: 'shared' | 'process' | 'unverified', failures, since, unsettled }
+ *                      (unsettled: requests of this minute or bytes counted here that Valkey has not confirmed)
  *   scope              'process' | 'shared'
  *
  * Process scope (the default: CONNECT_SHARED_LIMITS unset). Counted in this process's memory, which is right only
  * for a single-process deployment: a second replica would give every share and owner a second allowance.
  *
  * Shared scope (CONNECT_SHARED_LIMITS=1, needs VALKEY_URL). Every replica counts together on Valkey, both counters
- * with one model: each process keeps its own running total (accepted requests per share and fixed UTC minute; bytes
+ * with one model: each process keeps its own running total (requests through a share per fixed UTC minute; bytes
  * per owner and UTC day) and writes it into its own field of one hash; a script keeps the larger value, so a retry,
- * a late reply or a second write never counts the same request or byte twice, and answers every replica's sum.
- *   - a request is checked and counted in one step on that hash (refused when the sum has reached the minute);
+ * a late reply, a command resent after a reconnect or a second write never counts the same request or byte twice,
+ * and answers every replica's sum.
+ *   - a request takes its number in this process's minute before it asks (n), and is checked and counted in one step
+ *     on that hash as "this replica's n-th request": refused when the sum without it has reached the minute; either
+ *     way this replica's field becomes at least n. A request's count is thus absolute, never "one more": the same
+ *     question arriving late, twice, or after the recovery write that already carries it settles one count. As in
+ *     the process scope, a refused request counts too; it comes only once the minute is full, so it changes no answer;
  *   - bytes are written about once a second and on each check that is a second old; an owner over the allowance is
  *     refused on every replica within about a second. Bytes moved before midnight are settled on their own day, and
  *     stop() waits for a write already on its way before the last one.
@@ -30,33 +36,37 @@
  * one total, whichever side of a failure or a recovery it falls on.
  *
  * status() is per counter and current: a counter is 'process' from its own failure until its own calls answer
- * again and Valkey holds what it counted here meanwhile ('unverified': no call has answered yet). One counter's
- * success never clears the other's failure. While a counter fails, sync() asks Valkey with that counter's script
- * once a second, so it recovers without traffic.
+ * again and Valkey holds what it counted here meanwhile ('unverified': none of its calls has answered yet; a Valkey
+ * ping verifies neither counter). One counter's success never clears the other's failure. While a counter fails or
+ * has not answered yet, sync() asks Valkey with that counter's script once a second, so it settles without traffic.
  */
 const crypto = require('node:crypto');
 
 const DAY_TTL_S = 2 * 86400;
 const MINUTE_MS = 60_000;
 const MINUTE_TTL_S = 120;
-// KEYS[1] the hash (a share's minute, an owner's day); ARGV: this replica's field, its running total, the TTL, the
-// limit (0: settle only; otherwise count one more unless every replica's sum has reached it). Keeps the larger total
-// and returns { every replica's sum, this replica's stored total, 1 when refused } (sum and total as strings).
+// KEYS[1] the hash (a share's minute, an owner's day); ARGV: this replica's field, its running total n, the TTL, the
+// limit (0: settle only; otherwise n is this replica's n-th request, refused when every replica's sum without it,
+// counting this replica as at least n - 1, has reached the limit). Either way the field becomes the larger of what it
+// holds and n, so the same call twice counts once. Returns { every replica's sum, this replica's stored total,
+// 1 when refused } (sum and total as strings).
 const COUNT_SCRIPT = `
 local stored = tonumber(redis.call('HGET', KEYS[1], ARGV[1]) or '0')
-local cur = stored
-local v = tonumber(ARGV[2])
-if v > cur then cur = v end
-local sum = cur - stored
-for _, x in ipairs(redis.call('HVALS', KEYS[1])) do sum = sum + tonumber(x) end
+local others = 0 - stored
+for _, x in ipairs(redis.call('HVALS', KEYS[1])) do others = others + tonumber(x) end
+local n = tonumber(ARGV[2])
 local max = tonumber(ARGV[4])
 local refused = 0
 if max > 0 then
-  if sum >= max then refused = 1 else cur = cur + 1; sum = sum + 1 end
+  local before = stored
+  if n - 1 > before then before = n - 1 end
+  if others + before >= max then refused = 1 end
 end
+local cur = stored
+if n > cur then cur = n end
 if cur > stored then redis.call('HSET', KEYS[1], ARGV[1], tostring(cur)) end
 if cur > 0 then redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3])) end
-return { tostring(sum), tostring(cur), refused }
+return { tostring(others + cur), tostring(cur), refused }
 `;
 
 function createShareLimits({
@@ -122,15 +132,17 @@ function createShareLimits({
         return w.count > perMinute;
     }
 
-    // Shared scope: `${minute}\n${share}` → { share, start, mine: every request this process let through in that
-    // fixed minute, settled: the part Valkey holds, others: the other replicas' at the last answer }.
+    // Shared scope: `${minute}\n${share}` → { share, start, mine: every request through this process in that fixed
+    // minute (numbered before it asks), settled: the part Valkey holds, held: the highest number counted here without
+    // Valkey's answer (its question may still land: it lands as the same number), others: the other replicas' at
+    // the last answer }.
     const minutes = new Map();
     const minuteStart = () => Math.floor(now() / MINUTE_MS) * MINUTE_MS;
     function minute(shareId) {
         const start = minuteStart();
         const k = `${start}\n${shareId}`;
         let m = minutes.get(k);
-        if (!m) { m = { share: shareId, start, mine: 0, settled: 0, others: 0 }; minutes.set(k, m); }
+        if (!m) { m = { share: shareId, start, mine: 0, settled: 0, held: 0, others: 0 }; minutes.set(k, m); }
         return m;
     }
     const minuteKey = (m) => valkey.key('share-requests', String(m.start / 1000), m.share);
@@ -142,21 +154,25 @@ function createShareLimits({
     async function overRate(share) {
         if (!shared) return overRateHere(share.id);
         const m = minute(share.id);
+        const n = ++m.mine;
         if (!resting('requests')) {
             try {
-                const r = await count(minuteKey(m), m.mine, MINUTE_TTL_S, perMinute);
+                const r = await count(minuteKey(m), n, MINUTE_TTL_S, perMinute);
                 answered(m, r);
                 worked('requests');
                 return r.refused;
             } catch (err) {
+                // Whether Valkey counted it is not known: it is counted here as number n, which is what Valkey
+                // holds for it if the question lands after all, and what the next answer settles.
+                m.held = Math.max(m.held, n);
                 failed('requests', err);
             }
+        } else {
+            m.held = Math.max(m.held, n);
         }
         // The same minute, counted here: the other replicas' requests at Valkey's last answer plus every request
-        // this process let through; Valkey gets this total with the next answer.
-        if (m.others + m.mine >= perMinute) return true;
-        m.mine++;
-        return false;
+        // through this process before this one.
+        return m.others + n - 1 >= perMinute;
     }
 
     // `${day}\n${owner}` → { owner, day, mine: every byte this process moved, settled: the part Valkey holds,
@@ -182,9 +198,20 @@ function createShareLimits({
         let n = 0;
         if (name === 'requests') {
             const start = minuteStart();
-            for (const m of minutes.values()) if (m.start === start && m.mine > m.settled) n++;
+            for (const m of minutes.values()) if (m.start === start && m.held > m.settled) n++;
         } else {
             for (const e of entries.values()) if (e.failed) n++;
+        }
+        return n;
+    }
+    /** How much a counter counted here that Valkey has not confirmed: requests of this minute, or bytes. */
+    function unsettled(name) {
+        let n = 0;
+        if (name === 'requests') {
+            const start = minuteStart();
+            for (const m of minutes.values()) if (m.start === start) n += Math.max(0, m.held - m.settled);
+        } else {
+            for (const e of entries.values()) if (e.failed) n += Math.max(0, e.mine - e.settled);
         }
         return n;
     }
@@ -217,7 +244,8 @@ function createShareLimits({
         return e.others + e.mine >= perDay;
     }
 
-    /** A failing counter with nothing left to settle asks Valkey with its own script (writing nothing). */
+    /** A counter that fails or has not answered yet, with nothing to settle, asks Valkey with its own script
+     *  (writing nothing). */
     async function probe(name) {
         try {
             await count(valkey.key(`share-${name}`, 'probe'), 0, MINUTE_TTL_S, 0);
@@ -236,10 +264,11 @@ function createShareLimits({
         const requests = [...minutes].map(async ([k, m]) => {
             // A minute that is over limits nothing any more.
             if (m.start !== start) { minutes.delete(k); return; }
-            if (m.mine <= m.settled) return;
+            // Only what was counted here without an answer: a request still asking settles itself.
+            if (m.held <= m.settled) return;
             asked.requests = true;
             try {
-                answered(m, await count(minuteKey(m), m.mine, MINUTE_TTL_S, 0));
+                answered(m, await count(minuteKey(m), m.held, MINUTE_TTL_S, 0));
                 worked('requests');
             } catch (err) {
                 failed('requests', err);
@@ -257,7 +286,8 @@ function createShareLimits({
             }
         });
         await Promise.all([...requests, ...bytes]);
-        await Promise.all(['requests', 'bytes'].filter((n) => failing[n] && !asked[n] && health[n].since !== null).map(probe));
+        const ask = (n) => !asked[n] && ((failing[n] && health[n].since !== null) || health[n].answeredAt === null);
+        await Promise.all(['requests', 'bytes'].filter(ask).map(probe));
     }
     const timer = shared ? setInterval(() => { sync().catch(() => {}); }, syncMs) : null;
     if (timer) timer.unref();
@@ -272,9 +302,9 @@ function createShareLimits({
     const iso = (t) => (t === null ? null : new Date(t).toISOString());
     function counter(name) {
         const h = health[name];
-        if (!shared) return { counting: 'process', failures: 0, since: null };
+        if (!shared) return { counting: 'process', failures: 0, since: null, unsettled: 0 };
         const counting = h.since !== null || held(name) ? 'process' : h.answeredAt === null ? 'unverified' : 'shared';
-        return { counting, failures: h.failures, since: iso(h.since) };
+        return { counting, failures: h.failures, since: iso(h.since), unsettled: unsettled(name) };
     }
     function status() {
         const counters = { requests: counter('requests'), bytes: counter('bytes') };

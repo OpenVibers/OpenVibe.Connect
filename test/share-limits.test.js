@@ -4,6 +4,7 @@
 const assert = require('node:assert/strict');
 const configLib = require('../server/config');
 const { createShareLimits } = require('../server/edge/share-limits');
+const { createServiceReadiness } = require('../server/observability');
 const { boot } = require('./helpers/boot');
 const { check, done } = require('./helpers/check');
 
@@ -13,7 +14,8 @@ const { check, done } = require('./helpers/check');
  *   state.broken     the calls of these counters fail at once ('requests', 'bytes'); the other counter answers
  *   state.hang       every call waits for an answer that never comes
  *   state.hold       'answer': a write is applied now and its answer waits; 'write': the write itself waits
- *                    (release() applies and answers the held ones, fail() drops them with an error)
+ *                    (release() applies and answers the held ones, fail() drops them with an error; a held
+ *                    entry's apply() runs the same command again, as a client resending it after a reconnect)
  *   state.loseReply  the next n writes are applied, then their answer is lost (an error)
  *   state.pingHold   ready() waits until pong() answers it
  */
@@ -24,7 +26,7 @@ function fakeValkey({ prefix = 'ov:connect:' } = {}) {
         state.calls++;
         if (state.down || state.broken.has(kind)) return Promise.reject(new Error('connection refused'));
         if (state.hang) return new Promise(() => {});
-        if (state.hold === 'write') return new Promise((resolve, reject) => state.held.push({ ok: () => resolve(apply()), fail: reject }));
+        if (state.hold === 'write') return new Promise((resolve, reject) => state.held.push({ ok: () => resolve(apply()), fail: reject, apply }));
         const out = apply();
         if (state.loseReply > 0) { state.loseReply--; return Promise.reject(new Error('connection reset')); }
         if (state.hold === 'answer') return new Promise((resolve, reject) => state.held.push({ ok: () => resolve(out), fail: reject }));
@@ -32,18 +34,18 @@ function fakeValkey({ prefix = 'ov:connect:' } = {}) {
     }
     const client = {
         defineCommand(name) {
-            // server/edge/share-limits.js' script: keep this replica's larger running total, count one more unless
-            // the sum has reached the limit (0: settle only), answer the sum.
+            // server/edge/share-limits.js' script: this replica's field becomes the larger of what it holds and n;
+            // with a limit, n is its n-th request, refused when the sum without it has reached the limit; answer the sum.
             client[name] = (n, key, field, total, ttl, limit) => run(key.includes(':share-bytes:') ? 'bytes' : 'requests', () => {
                 const h = data.get(key) instanceof Map ? data.get(key) : new Map();
                 const stored = Number(h.get(field) || 0);
-                let cur = Math.max(stored, Number(total));
-                let sum = cur - stored;
-                for (const v of h.values()) sum += v;
-                let refused = 0;
-                if (Number(limit) > 0) { if (sum >= Number(limit)) refused = 1; else { cur++; sum++; } }
+                let others = -stored;
+                for (const v of h.values()) others += v;
+                const want = Number(total);
+                const refused = Number(limit) > 0 && others + Math.max(stored, want - 1) >= Number(limit) ? 1 : 0;
+                const cur = Math.max(stored, want);
                 if (cur > stored) { h.set(field, cur); data.set(key, h); }
-                return [String(sum), String(cur), refused];
+                return [String(others + cur), String(cur), refused];
             });
         },
     };
@@ -368,7 +370,7 @@ const K = 1024;
         await a.stop();
     });
 
-    await check('on: requests accepted on either side of a failure or a recovery count in one minute', async () => {
+    await check('on: requests on either side of a failure or a recovery count in one minute, each once', async () => {
         clock = Date.parse('2026-12-22T14:00:05Z');
         // One replica: one request on Valkey, one counted here, Valkey back: one more, then the minute is full.
         let v = fakeValkey();
@@ -379,8 +381,9 @@ const K = 1024;
         v.state.down = false;
         clock += 1000;
         assert.equal(await a.overRate(share), false, '3, on Valkey');
+        assert.equal(v.requestsOf('2026-12-22T14:00:05Z', share.id), 3, 'the one counted here reached Valkey once');
         assert.equal(await a.overRate(share), true, 'the fourth is over: the minute did not start again at either change');
-        assert.equal(v.requestsOf('2026-12-22T14:00:05Z', share.id), 3);
+        assert.equal(v.requestsOf('2026-12-22T14:00:05Z', share.id), 4, 'a refused request counts too, as in one process');
         await a.stop();
 
         // Two replicas, failure: two requests on Valkey, then B counts here from what Valkey last told it.
@@ -408,8 +411,93 @@ const K = 1024;
         assert.equal(await e.overRate(share), false, 'the third, on Valkey');
         assert.equal(await d.overRate(share), true, 'D\'s two plus E\'s one fill the minute');
         assert.equal(await e.overRate(share), true);
-        assert.equal(v.requestsOf('2026-12-22T14:02:05Z', share.id), 3);
+        assert.equal(v.requestsOf('2026-12-22T14:02:05Z', share.id), 5, 'five requests through the share, each counted once');
         await d.stop(); await e.stop();
+    });
+
+    await check('admission-settlement: one accepted request whose count arrives late or twice during a recovery settles once, in both orders', async () => {
+        for (const order of ['late after the recovery write', 'late before the recovery write']) {
+            clock = Date.parse('2026-12-22T15:00:05Z');
+            const { valkey, state, requestsOf } = fakeValkey();
+            const timers = manualTimers();
+            const a = on(valkey, timers);
+            state.hold = 'write';
+            const asking = a.overRate(share);
+            await turn();
+            assert.equal(timers.fire(), 1, `${order}: the admission waits on one bound`);
+            assert.equal(await asking, false, `${order}: the request goes on, counted here`);
+            let st = a.status().counters.requests;
+            assert.equal(st.counting, 'process', `${order}: whether Valkey counted it is not known`);
+            assert.equal(st.unsettled, 1, `${order}: the one request Valkey has not confirmed is explicit`);
+            state.hold = null;
+            const late = state.held.splice(0);
+            assert.equal(late.length, 1);
+            const deliver = () => { for (const h of late) { h.ok(); h.apply(); } };   // delivered, then resent
+            clock += 1000;
+            if (order === 'late before the recovery write') deliver();
+            await a.sync();
+            if (order === 'late after the recovery write') deliver();
+            await turn();
+            assert.equal(requestsOf('2026-12-22T15:00:05Z', share.id), 1, `${order}: one accepted request is one count on Valkey`);
+            st = a.status().counters.requests;
+            assert.equal(st.counting, 'shared', `${order}: settled`);
+            assert.equal(st.unsettled, 0);
+            assert.equal(await a.overRate(share), false, `${order}: 2`);
+            assert.equal(await a.overRate(share), false, `${order}: 3`);
+            assert.equal(await a.overRate(share), true, `${order}: the fourth is over, not the fifth`);
+            await a.stop();
+        }
+    });
+
+    await check('cold-mixed-readiness: a healthy ping verifies no counter: unverified until both counters have answered', async () => {
+        clock = Date.parse('2026-12-22T16:00:05Z');
+        const s = { db: { ready: async () => ({ ok: true, detail: 'test' }) } };
+        const readinessOf = (valkey, limits) => createServiceReadiness({ s, config: config({ CONNECT_SHARED_LIMITS: '1' }), valkey, limits });
+        const shareLimits = async (r) => (await r.run()).checks.share_limits;
+
+        // Cold: the ping answers, neither counter has.
+        let v = fakeValkey();
+        let a = on(v.valkey, { syncMs: 3_600_000 });
+        let r = readinessOf(v.valkey, a);
+        let c = await shareLimits(r);
+        assert.equal(c.status, 'fail', 'not "ok" on a ping alone');
+        assert.equal(c.detail.counting, 'unverified');
+        assert.equal(c.detail.counters.requests.counting, 'unverified');
+        assert.equal(c.detail.counters.bytes.counting, 'unverified');
+
+        // Mixed: requests answered, bytes not yet.
+        assert.equal(await a.overRate(share), false);
+        c = await shareLimits(r);
+        assert.equal(c.status, 'fail', 'one counter answering does not verify the other');
+        assert.equal(c.detail.counting, 'unverified');
+        assert.equal(c.detail.counters.requests.counting, 'shared');
+        assert.equal(c.detail.counters.bytes.counting, 'unverified');
+        assert.match(c.error, /bytes/);
+
+        // Without traffic, sync asks the counter that has not answered; then both are verified.
+        await a.sync();
+        c = await shareLimits(r);
+        assert.equal(c.status, 'ok');
+        assert.equal(c.detail.counting, 'shared');
+        assert.equal(v.requestsOf('2026-12-22T16:00:05Z', share.id), 1, 'asking writes no count');
+        await a.stop();
+
+        // Other order: bytes answered, requests not yet.
+        v = fakeValkey();
+        a = on(v.valkey, { syncMs: 3_600_000 });
+        r = readinessOf(v.valkey, a);
+        assert.equal(await a.overBytes('sub_alex'), false);
+        c = await shareLimits(r);
+        assert.equal(c.status, 'fail');
+        assert.equal(c.detail.counting, 'unverified');
+        assert.equal(c.detail.counters.requests.counting, 'unverified');
+        assert.equal(c.detail.counters.bytes.counting, 'shared');
+        assert.match(c.error, /requests/);
+        await a.sync();
+        c = await shareLimits(r);
+        assert.equal(c.status, 'ok');
+        assert.equal(c.detail.counting, 'shared');
+        await a.stop();
     });
 
     await check('the app refuses to start with the switch on and no Valkey, and readiness says where limits count', async () => {
@@ -425,8 +513,9 @@ const K = 1024;
         const { valkey, state } = fakeValkey();
         const t = await boot({ env: { CONNECT_SHARED_LIMITS: '1' }, valkey });
         let ready = (await t.get('/api/ready')).json();
-        assert.equal(ready.checks.share_limits.status, 'ok', 'Valkey answers and nothing failed');
-        assert.equal(ready.checks.share_limits.detail.counting, 'unverified', 'no counter has answered yet: not "shared"');
+        // Cold, sync may or may not have asked both counters yet: 'ok' exactly when both have answered.
+        assert.equal(ready.checks.share_limits.status === 'ok', ready.checks.share_limits.detail.counting === 'shared', 'not "ok" while unverified');
+        assert.notEqual(ready.checks.share_limits.detail.counting, 'process');
 
         assert.equal(await t.ctx.proxy.limits.overRate(share), false);
         assert.equal(await t.ctx.proxy.limits.overBytes('sub_alex'), false);

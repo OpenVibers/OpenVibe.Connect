@@ -22,7 +22,8 @@ function createServiceReadiness({ s, config, valkey = null, release = null, tunn
             },
             { name: 'valkey', required: false, check: async () => (valkey ? valkey.ready() : { skipped: 'VALKEY_URL not set: per-caller limits count in this process only' }) },
             // Where a share's requests per minute and an owner's bytes per day are counted, per counter and as of the
-            // answer: run one process unless shared. 'ok' only when Valkey answers and no counter counts here.
+            // answer: run one process unless shared. 'ok' only when Valkey answers and both counters have answered on
+            // it with nothing counted here (a ping verifies neither counter's own calls).
             {
                 name: 'share_limits', required: false,
                 check: async () => {
@@ -37,6 +38,10 @@ function createServiceReadiness({ s, config, valkey = null, release = null, tunn
                     }
                     // No counter has failed yet, so where the next one counts is not known: say so, not "process".
                     if (!ping || !ping.ok) return { ok: false, error: 'Valkey does not answer: share limits count in this process only once a call fails', detail: { ...st, counting: 'unverified', valkey: 'no answer' } };
+                    if (st.counting !== 'shared') {
+                        const which = Object.keys(st.counters).filter((n) => st.counters[n].counting !== 'shared').join(', ');
+                        return { ok: false, error: `not verified yet (${which}): no call has answered on Valkey`, detail: { ...st, counting: 'unverified' } };
+                    }
                     return { ok: true, detail: st };
                 },
             },

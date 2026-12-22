@@ -166,7 +166,9 @@ rules and owner settings. `ov test` runs the same.
   day are shared by every replica only with `CONNECT_SHARED_LIMITS=1` (needs `VALKEY_URL`); turn it on before
   running Connect on more than one process. Every Valkey wait is bounded (250 ms); when Valkey fails, a replica
   goes on with the same running totals in its own memory (folded into Valkey at its next answer), and
-  `/api/ready` shows `share_limits` failed per counter (requests, bytes) meanwhile.
+  `/api/ready` shows `share_limits` failed per counter (requests, bytes) meanwhile, with what Valkey has not
+  confirmed (`unsettled`). A request is counted as "this replica's n-th", never "one more", so a late or resent
+  call counts once. Until both counters' own calls have answered (a ping is not enough) it says `unverified`.
 
 ## Documentation
 
