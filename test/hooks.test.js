@@ -283,6 +283,64 @@ const SECRET = 'hook-delivery-secret-0123456789abcdef';
         assert.strictEqual(Number(await t.ctx.s.db.value('SELECT count(*)::int FROM hook_deliveries WHERE request_id = $1', [ref])), 1, 'the owner still sees the attempt');
     });
 
+    await check('past the owner\'s deadline, before the sweep marks the share closed: no waiting body reaches its connected computer', async () => {
+        const db = t.ctx.s.db;
+        const brief = await t.makeShare(alex, { label: 'deadline', port: app.port });
+        const h = (await t.get(`/api/v1/shares/${brief.share.id}/hooks`, { as: alex, json: { path: '/webhooks/deadline' } })).json().hook;
+        const c = t.client({ key: brief.key, port: app.port });
+        await c.ready();
+        const ref = (await t.get(`/h/${h.id}`, { method: 'POST', body: '{"late":1}' })).json().id;
+        const env = (await db.one("SELECT envelope FROM service_outbox WHERE envelope->'payload'->>'body_ref' = $1", [ref])).envelope;
+        await db.exec(`INSERT INTO hook_requests (id, hook_id, method, headers, body, received_at, expires_at)
+                       VALUES ('hb_deadline_legacy001', $1, 'POST', '[]'::jsonb, $2::bytea, now(), now() + interval '72 hours')`, [h.id, Buffer.from('plain past the deadline')]);
+        await db.exec("UPDATE shares SET expires_at = now() - interval '1 second' WHERE id = $1", [brief.share.id]);
+        assert.strictEqual(await db.value('SELECT status FROM shares WHERE id = $1', [brief.share.id]), 'active', 'the sweep has not run yet');
+        assert.strictEqual(await t.ctx.hooks.request(ref), null, 'its time is up: the body is no one\'s to receive');
+        assert.deepStrictEqual((await deliver(env)).json(), { gone: true }, 'Events\' retry finds it gone');
+        assert.strictEqual(app.seen.filter((x) => x.url === '/webhooks/deadline').length, 0, 'the app got nothing');
+        assert.strictEqual(await t.ctx.hooks.sealLegacy(), 0, 'a body past the deadline is not rewritten');
+        assert.deepStrictEqual(await t.ctx.hooks.retire(), { emptied: 0, dropped: 2 }, 'both waiting bodies are dropped');
+        assert.strictEqual(Number(await db.value('SELECT count(*)::int FROM hook_requests WHERE hook_id = $1', [h.id])), 0);
+        c.stop();
+    });
+
+    await check('a failure logged while the other path delivers the webhook never shows as its latest status', async () => {
+        const s = t.ctx.s;
+        const h = (await t.get(`/api/v1/shares/${made.share.id}/hooks`, { as: alex, json: { path: '/webhooks/race' } })).json().hook;
+        const ref = (await t.get(`/h/${h.id}`, { method: 'POST', body: '{"race":1}' })).json().id;
+        // The other path settles the webhook right after fail() has checked it, as soon as the database lets it.
+        let armed = false;
+        let other = null;
+        const spy = (q) => {
+            const real = q.maybe;
+            q.maybe = async (text, values) => {
+                const out = await real.call(q, text, values);
+                if (armed && /owner_subject, local_path FROM share_hooks/.test(text)) {
+                    armed = false;
+                    other = s.db.detached(() => t.ctx.hooks.settle(ref, 204));
+                    if (!s.db.inTransaction()) await other;
+                }
+                return out;
+            };
+            return q;
+        };
+        const realMaybe = s.db.maybe;
+        const realTx = s.tx;
+        spy(s.db);
+        s.tx = (fn) => realTx((q) => fn(spy(q)));
+        try {
+            armed = true;
+            await t.ctx.hooks.fail(ref, 502, 'synthetic bad gateway');
+            assert.ok(other, 'the other path ran in between');
+            assert.strictEqual(await other, true, 'and delivered it');
+        } finally { s.db.maybe = realMaybe; s.tx = realTx; }
+        const now = (await t.get(`/api/v1/shares/${made.share.id}/hooks`, { as: alex })).json().hooks.find((x) => x.id === h.id);
+        assert.deepStrictEqual([now.delivered, now.last_status], [1, 204], 'the owner sees the delivery as the latest status');
+        assert.strictEqual(now.deliveries[0].status, 204, 'newest first: the delivery');
+        assert.strictEqual(await t.ctx.hooks.fail(ref, 502, 'late'), false, 'and no failure after it');
+        await t.get(`/api/v1/shares/${made.share.id}/hooks/${h.id}`, { as: alex, method: 'DELETE' });
+    });
+
     await check('the page: make one with a plain form', async () => {
         const r = await t.get(`/shares/${made.share.id}/hooks`, { as: alex, method: 'POST', form: { path: '/hooks/stripe', label: 'Stripe' } });
         assert.strictEqual(r.status, 201, r.text);
