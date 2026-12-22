@@ -267,7 +267,9 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             // Keep-online, v0 (CON-17): a browser waits on this page, asking again every 10 seconds, and lands on the app
             // the moment its computer is back; when it was last connected says how long the wait may be.
             const last = share.last_connected_at ? ` It was last connected ${ago(share.last_connected_at, now())}.` : '';
-            sendProblem(req, res, 503, 'offline', 'The computer is not connected', `Nothing is connected to ${share.host} right now.${last} If it is yours, start ov-connect on your computer.`, {
+            // What it is for, in its owner's words: this visitor passed the gate, so they may read it.
+            const forWhat = share.note ? ` What it is for: “${share.note}”.` : '';
+            sendProblem(req, res, 503, 'offline', 'The computer is not connected', `Nothing is connected to ${share.host} right now.${forWhat}${last} If it is yours, start ov-connect on your computer.`, {
                 link: { href: `${config.baseUrl}/shares/${share.id}`, text: 'Open the share page' }, headers: { 'retry-after': '10' },
                 refresh: 10, note: 'This page asks again every 10 seconds and opens the app as soon as the computer is back.',
                 notify: who && who.subject ? '/__ovc/notify' : '',

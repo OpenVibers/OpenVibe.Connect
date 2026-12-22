@@ -62,6 +62,7 @@
 .cn-share-main { display: grid; gap: 2px; min-width: 0; flex: 1; }
 .cn-share-main b { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; overflow-wrap: anywhere; }
 .cn-share-main span { font-size: 13px; color: var(--ovk-muted); }
+.cn-share-main .cn-share-for { font-size: 14px; color: var(--ovk-text); overflow-wrap: anywhere; }
 .cn-share-dot, .cn-state i { width: 10px; height: 10px; border-radius: 50%; flex: none; background: var(--ovk-muted); }
 .is-on.cn-share-dot, .cn-state.is-on i { background: var(--ovk-ok); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ovk-ok) 20%, transparent); }
 .is-off.cn-share-dot, .cn-state.is-off i { background: var(--ovk-warn); }
@@ -112,6 +113,7 @@
 .cn-head h1 a { color: var(--room-strong); text-decoration: none; }
 .cn-head h1 a:hover { text-decoration: underline; }
 .cn-head p { margin: 0; color: var(--ovk-muted); }
+.cn-head p.cn-for { color: var(--ovk-text); font-size: 1.05rem; overflow-wrap: anywhere; }
 .cn-state { display: inline-flex; align-items: center; gap: 8px; justify-self: start; padding: 4px 12px 4px 10px; border-radius: 999px; font-size: 13px; font-weight: 600; border: 1px solid var(--ovk-line); }
 
 .cn-key { display: grid; gap: 12px; padding: 20px; border-radius: var(--ovk-radius, 16px); border: 1px solid color-mix(in srgb, var(--room-accent) 50%, var(--ovk-line)); background: color-mix(in srgb, var(--room-accent) 7%, var(--ovk-panel)); }

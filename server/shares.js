@@ -50,6 +50,13 @@ const SIGNIN_NOT_YET = '"Anyone signed in" opens with the abuse check. For now, 
 const isStaff = (owner) => Boolean(owner && owner.role === 'admin');
 // A Space site's name: one DNS label with single hyphens, so never a share's "--" host (OpenVibe.Space's NAME_RE).
 const SITE_LABEL_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,62}$/;
+// What a share is for, in the owner's words (the Link family 12-05: an address alone said nothing): one line of at most
+// 200 characters, its spaces and line breaks folded; empty clears it. The owner and the people let in see it, nobody else.
+function purpose(value) {
+    const text = String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, 200).trim();
+    return text || null;
+}
+
 const OFFLINE_SITE_HELP = 'The fallback is one of your OpenVibe.Space sites: https://<name>.openvibe.website, optionally with a path.';
 
 /**
@@ -226,7 +233,7 @@ function createShares(s, { config, resolveNamed }) {
         const bound = mode === 'named' ? await bindRecipients(named) : {};
         const host = hostFor(label, owner.username, domain);
         if (!host) throw new ShareError(422, 'share.name_too_long', 'That name and your username make an address longer than 63 characters. Pick a shorter name.');
-        const note = input.note ? String(input.note).slice(0, 200) : null;
+        const note = purpose(input.note);
         const ttl = expiresIn(input.expires_in);
 
         const live = await db.one("SELECT count(*)::int AS n FROM shares WHERE owner_subject = $1 AND status = 'active' AND NOT link_preview", [owner.subject]);
@@ -271,7 +278,7 @@ function createShares(s, { config, resolveNamed }) {
             ? previous : await bindRecipients(named, previous);
         const port = input.port === undefined ? share.local_port : Number(input.port);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new ShareError(422, 'share.invalid_port', 'The port is a number from 1 to 65535.');
-        const note = input.note === undefined ? share.note : (input.note ? String(input.note).slice(0, 200) : null);
+        const note = input.note === undefined ? share.note : purpose(input.note);
         const policyChanged = mode !== share.mode || JSON.stringify(named) !== JSON.stringify(share.named) || !sameBindings(bound, previous);
         // offline_site: undefined keeps it; '' / null clears it (not a policy change: nobody is signed out).
         const keepOffline = input.offline_site === undefined;

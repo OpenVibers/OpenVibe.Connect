@@ -69,7 +69,7 @@ ${kit.icon('chevron')}</a></li>`;
     }
     return `<li class="cn-share"><a href="/shares/${esc(s.id)}">
 <span class="cn-share-dot ${state[1]}" aria-hidden="true"></span>
-<span class="cn-share-main"><b>${esc(s.host)}</b><span>${esc(state[0])} · port ${esc(s.local_port)} · ${esc(MODE_TEXT[s.mode] || s.mode)}</span></span>
+<span class="cn-share-main"><b>${esc(s.host)}</b>${s.note ? `<span class="cn-share-for">${esc(s.note)}</span>` : ''}<span>${esc(state[0])} · port ${esc(s.local_port)} · ${esc(MODE_TEXT[s.mode] || s.mode)}</span></span>
 ${kit.icon('chevron')}</a></li>`;
 }
 
@@ -102,6 +102,11 @@ function closesField(current, { keep = null } = {}) {
     return `<label class="cn-field cn-field-closes"><span>Closes by itself</span><select name="expires_in">${opts.map(([v, t]) => `<option value="${esc(v)}"${String(current) === v ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select><small>The address answers "ended" after that, and the computer is disconnected.</small></label>`;
 }
 
+/** What the share is for, in the owner's words: shown in their list, on its page and to the people let in. */
+function purposeField(value) {
+    return `<label class="cn-field"><span>What it's for <small>(optional)</small></span><input name="note" maxlength="200" value="${esc(value || '')}" placeholder="My agent portal, for Sam to try"><small>You and the people you let in see this. Nobody else does.</small></label>`;
+}
+
 function createForm({ values = {}, error = null, username = '', staff = false, domain = 'openvibe.link' } = {}) {
     const handle = String(username || 'you').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'you';
     return `<form class="cn-form" method="post" action="/shares" id="new">
@@ -111,6 +116,7 @@ ${error ? `<p class="cn-error" role="alert">${esc(error)}</p>` : ''}
 <label class="cn-field"><span>Name</span><span class="cn-addr"><input name="label" required maxlength="40" pattern="[a-z0-9]([a-z0-9]|-(?=[a-z0-9])){0,39}" value="${esc(values.label || '')}" placeholder="agents" autocapitalize="none" autocomplete="off" spellcheck="false"><span class="cn-addr-tail">--${esc(handle)}.${esc(domain)}</span></span><small>a–z, 0–9 and hyphens</small></label>
 <label class="cn-field cn-field-port"><span>Port on your computer</span><input name="port" required inputmode="numeric" pattern="[0-9]{1,5}" maxlength="5" value="${esc(values.port || '')}" placeholder="8080"></label>
 </div>
+${purposeField(values.note)}
 ${closesField(values.expires_in == null ? '' : values.expires_in)}
 <fieldset class="cn-modes"><legend>Who can open it</legend>
 ${modeChoices(values.mode || 'owner', staff)}
@@ -382,6 +388,7 @@ ${modeChoices(share.mode, staff)}
 </fieldset>
 <label class="cn-field"><span>People (for "the people you name")</span><input name="named" maxlength="2000" value="${esc(share.named_requires_review ? '' : share.named.join(', '))}" placeholder="sam, riley" autocapitalize="none" autocomplete="off" spellcheck="false"><small>OpenVibe usernames, separated by commas</small></label>
 ${share.named_requires_review ? '<label><input type="checkbox" name="confirm_named" value="1"> I checked that these are the accounts I want to share with.</label><p>Only you can open this link until you enter and confirm the recipients again.</p>' : ''}
+${purposeField(share.note)}
 <label class="cn-field cn-field-port"><span>Port on your computer</span><input name="port" inputmode="numeric" pattern="[0-9]{1,5}" maxlength="5" value="${esc(share.local_port)}"></label>
 ${closesField('keep', { keep: share.expires_at ? `As it is: ${until(share.expires_at, now)}` : 'As it is: only when you close it' })}
 <label class="cn-field"><span>While your computer is off <small>(optional)</small></span><input name="offline_site" type="url" maxlength="300" value="${esc(share.offline_site || '')}" placeholder="https://yourname.openvibe.website" autocapitalize="none" autocomplete="off" spellcheck="false"><small>Send visitors to one of your OpenVibe.Space sites instead of the waiting page. The site's address alone keeps the page they asked for; with a path, everyone goes to that page.</small></label>
@@ -398,6 +405,7 @@ ${notice ? `<p class="cn-notice" role="status">${esc(notice)}</p>` : ''}
 ${error ? `<p class="cn-error" role="alert">${esc(error)}</p>` : ''}
 <header class="cn-head" data-cn-share="${esc(share.id)}"><span class="cn-state ${closed ? 'is-closed' : connected ? 'is-on' : 'is-off'}" role="status" aria-live="polite"><i aria-hidden="true"></i><span>${esc(state)}</span></span>
 <h1>${closed ? esc(share.host) : `<a href="${esc(share.url)}">${esc(share.host)}</a>`}</h1>
+${share.note ? `<p class="cn-for">${esc(share.note)}</p>` : ''}
 <p data-cn-line>${esc(stateText)}</p>
 ${closed ? '' : `<div class="cn-share-actions"><code id="cn-addr">${esc(share.url)}</code>
 <button type="button" class="cn-btn cn-btn-quiet" data-ovk-copy="#cn-addr" hidden>${kit.icon('copy')} Copy</button>
