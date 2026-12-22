@@ -14,8 +14,8 @@
  *   live(ref) → until when it may still be handed over (ms), or null: read again right before the handoff
  *   pending(shareId) → its undelivered refs, oldest first (handed over one at a time when its computer connects)
  *   deliveries(shareId, hookId?) → the owner's delivery log            sweep() → rows removed
- *   retire() → { emptied, dropped }: bodies no one may receive any more are gone (delivered, address/share closed or
- *   past the share's deadline)
+ *   retire({ shareId }?) → { emptied, dropped }: bodies no one may receive any more are gone (delivered, address/share
+ *   closed or past the share's deadline); closing a share runs it for that share right away, the sweep for all
  */
 const crypto = require('crypto');
 const { ids } = require('openvibe-contracts');
@@ -322,15 +322,19 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
 
     /**
      * The authoritative retirement: a delivered webhook keeps no body or provider header, and a waiting one on a removed
-     * address, a closed share or a share past its deadline is dropped (its delivery-log rows stay). → { emptied, dropped }
+     * address, a closed share or a share past its deadline is dropped (its delivery-log rows stay). The sweep runs it for
+     * every share; closing a share runs it for that one share at once ({ shareId }). → { emptied, dropped }
      */
-    async function retire() {
+    async function retire({ shareId = null } = {}) {
+        const one = shareId == null ? null : String(shareId);
         const emptied = await db.exec(`UPDATE hook_requests SET body = ''::bytea, headers = '[]'::jsonb
-                                        WHERE delivered_at IS NOT NULL AND (body <> ''::bytea OR headers <> '[]'::jsonb)`);
+                                        WHERE delivered_at IS NOT NULL AND (body <> ''::bytea OR headers <> '[]'::jsonb)
+                                          AND ($1::text IS NULL OR hook_id IN (SELECT id FROM share_hooks WHERE share_id = $1::text))`, [one]);
         const dropped = await db.exec(`DELETE FROM hook_requests r USING share_hooks h, shares s
                                         WHERE h.id = r.hook_id AND s.id = h.share_id AND r.delivered_at IS NULL
+                                          AND ($2::text IS NULL OR s.id = $2::text)
                                           AND (h.status <> 'active' OR s.status <> 'active' OR (s.expires_at IS NOT NULL AND s.expires_at <= $1))`,
-                                      [new Date(now()).toISOString()]);
+                                      [new Date(now()).toISOString(), one]);
         return { emptied, dropped };
     }
 

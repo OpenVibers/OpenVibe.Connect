@@ -81,7 +81,9 @@ async function createApp(opts = {}) {
         }
     }
     const resolveNamed = require('./named-identity').createNamedResolver({ config, fetchImpl });
-    const shares = createShares(s, { config, resolveNamed });
+    // A share that closes (its owner, its deadline, a report) drops its waiting webhook bodies at once (W3-RIGHTS-04);
+    // hooks is made below, before any share can close.
+    const shares = createShares(s, { config, resolveNamed, log, onClose: (shareId) => hooks.retire({ shareId }) });
     // "Tell me when it's back" (CON-17): when a share's computer connects, everyone waiting on it gets one notification.
     const notifier = opts.notifier || require('./notify').createNotifier({ config, fetchImpl, log });
     // A person's computer as OpenVibe Link (CON-4): its node token and a single-use tunnel token; its owner's machines.

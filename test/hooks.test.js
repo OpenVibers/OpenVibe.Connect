@@ -280,9 +280,53 @@ const SECRET = 'hook-delivery-secret-0123456789abcdef';
         await t.ctx.shares.revoke({ subject: other.share.owner_subject }, other.share.id);
         assert.strictEqual(await t.ctx.hooks.request(ref), null, 'closed: its body is no one\'s to receive');
         assert.deepStrictEqual((await deliver(env)).json(), { gone: true });
-        assert.deepStrictEqual(await t.ctx.hooks.retire(), { emptied: 0, dropped: 1 });
-        assert.strictEqual(await t.ctx.s.db.maybe('SELECT id FROM hook_requests WHERE id = $1', [ref]), null);
+        assert.strictEqual(await t.ctx.s.db.maybe('SELECT id FROM hook_requests WHERE id = $1', [ref]), null, 'dropped as the share closed');
+        assert.deepStrictEqual(await t.ctx.hooks.retire(), { emptied: 0, dropped: 0 }, 'the sweep finds nothing left');
         assert.strictEqual(Number(await t.ctx.s.db.value('SELECT count(*)::int FROM hook_deliveries WHERE request_id = $1', [ref])), 1, 'the owner still sees the attempt');
+    });
+
+    await check('a share that closes drops its waiting bodies right then, not at the next sweep: by its owner, after a report, on its deadline', async () => {
+        const db = t.ctx.s.db;
+        const waiting = async (label) => {
+            const sh = await t.makeShare(alex, { label, port: app.port });
+            const h = (await t.get(`/api/v1/shares/${sh.share.id}/hooks`, { as: alex, json: { path: `/webhooks/${label}` } })).json().hook;
+            const ref = (await t.get(`/h/${h.id}`, { method: 'POST', body: JSON.stringify({ label }) })).json().id;
+            assert.strictEqual(await t.ctx.hooks.fail(ref, 503, 'synthetic offline'), true);
+            return { share: sh.share, ref };
+        };
+        const kept = async (ref) => Boolean(await db.maybe('SELECT id FROM hook_requests WHERE id = $1', [ref]));
+        const receipts = async (ref) => Number(await db.value('SELECT count(*)::int FROM hook_deliveries WHERE request_id = $1', [ref]));
+        // Another share past its deadline, not yet marked closed: only the share that closes is retired.
+        const late = await waiting('close-late');
+        await db.exec("UPDATE shares SET expires_at = now() - interval '1 second' WHERE id = $1", [late.share.id]);
+
+        const mine = await waiting('close-owner');
+        assert.strictEqual((await t.get(`/api/v1/shares/${mine.share.id}`, { as: alex, method: 'DELETE' })).status, 200);
+        assert.strictEqual(await kept(mine.ref), false, 'closed by its owner: the waiting body is gone');
+        assert.strictEqual(await receipts(mine.ref), 1, 'its receipt stays');
+
+        const reported = await waiting('close-report');
+        const staff = t.network.addUser('staff_hooks', { role: 'admin' });
+        const { id } = await t.ctx.shares.report({ host: reported.share.host, reason: 'abuse' });
+        assert.strictEqual((await t.ctx.shares.handleReport({ subject: staff.subject, role: 'admin' }, id, 'close')).share.status, 'revoked');
+        assert.strictEqual(await kept(reported.ref), false, 'closed after a report: gone');
+        assert.strictEqual(await receipts(reported.ref), 1);
+        assert.strictEqual(await kept(late.ref), true, 'another share is left to its own close');
+
+        const due = await t.ctx.shares.expireDue();
+        assert.ok(due.some((r) => r.id === late.share.id));
+        assert.strictEqual(await kept(late.ref), false, 'closed on its deadline: gone, before the webhook sweep runs');
+        assert.strictEqual(await receipts(late.ref), 1);
+
+        // Retirement failing never keeps a share open: the share closes, its body is no one's, and the sweep drops it.
+        const stuck = await waiting('close-fails');
+        const realRetire = t.ctx.hooks.retire;
+        t.ctx.hooks.retire = async () => { throw new Error('synthetic'); };
+        try { assert.strictEqual((await t.ctx.shares.revoke({ subject: alex.subject }, stuck.share.id)).status, 'revoked'); } finally { t.ctx.hooks.retire = realRetire; }
+        assert.strictEqual(await t.ctx.hooks.request(stuck.ref), null);
+        assert.strictEqual(await kept(stuck.ref), true, 'left to the sweep');
+        await t.ctx.hooks.sweep();
+        assert.strictEqual(await kept(stuck.ref), false);
     });
 
     await check('past the owner\'s deadline, before the sweep marks the share closed: no waiting body reaches its connected computer', async () => {

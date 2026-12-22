@@ -132,7 +132,7 @@ function expiresIn(value) {
     return n;
 }
 
-function createShares(s, { config, resolveNamed }) {
+function createShares(s, { config, resolveNamed, onClose = null, log = console }) {
     const { db } = s;
     const domain = config.shares.domain;
     const scheme = config.shares.scheme;
@@ -410,10 +410,20 @@ function createShares(s, { config, resolveNamed }) {
         return revoke({ subject: share.owner_subject }, share.id);
     }
 
+    /**
+     * A share just closed (its owner, its deadline, a report): whatever waits on it (its webhook bodies) is let go now,
+     * not at the next sweep. The share is closed either way: a failure here is a warning, and the sweep is the backstop.
+     */
+    async function closed(shareId) {
+        if (!onClose) return;
+        try { await onClose(shareId); } catch (err) { log.warn('[OpenVibe.Connect] a closed share\'s waiting webhooks are left to the sweep:', err && err.message); }
+    }
+
     async function revoke(owner, id) {
         const share = await owned(owner, id);
         if (share.status === 'revoked') return share;
         await db.exec("UPDATE shares SET status = 'revoked', revoked_at = now(), updated_at = now(), policy_version = policy_version + 1 WHERE id = $1", [share.id]);
+        await closed(share.id);
         return get(share.id);
     }
 
@@ -446,6 +456,7 @@ function createShares(s, { config, resolveNamed }) {
         if (action === 'close') {
             await db.exec(`UPDATE shares SET status = 'revoked', revoked_at = now(), updated_at = now(), closed_reason = 'report',
                                   policy_version = policy_version + 1 WHERE id = $1 AND status = 'active'`, [r.share_id]);
+            await closed(r.share_id);
             await db.exec(`UPDATE share_reports SET status = 'closed_share', handled_by = $2, handled_at = now() WHERE share_id = $1 AND status = 'open'`, [r.share_id, staff.subject]);
             return { action, share: await get(r.share_id) };
         }
@@ -471,10 +482,12 @@ function createShares(s, { config, resolveNamed }) {
 
     /** Close every share whose time is up (the sweep in app.js); returns them, so their computers are let go. */
     async function expireDue() {
-        return db.many(
+        const due = await db.many(
             `UPDATE shares SET status = 'revoked', revoked_at = now(), updated_at = now(), policy_version = policy_version + 1
               WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= now() RETURNING id, host`,
         );
+        for (const r of due) await closed(r.id);
+        return due;
     }
 
     async function touchConnected(id) { await db.exec('UPDATE shares SET last_connected_at = now() WHERE id = $1', [id]); }
