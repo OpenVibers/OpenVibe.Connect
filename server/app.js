@@ -150,8 +150,9 @@ async function createApp(opts = {}) {
     /** Shares whose time is up close themselves (CON-6): their computers are disconnected and their lists forgotten. */
     ctx.expireSweep = async () => {
         let due = [];
-        try { due = await shares.expireDue(); } catch (err) { log.warn('[OpenVibe.Connect] expiry sweep failed:', err.message); return []; }
-        due.forEach((r) => { tunnels.close(r.id, 4003, 'the share ended'); proxy.forget(r.host); proxy.inspector.forget(r.id); });
+        // Each computer is let go as its share closes, before that share's waiting webhooks are (shares.expireDue).
+        const ended = (r) => { tunnels.close(r.id, 4003, 'the share ended'); proxy.forget(r.host); proxy.inspector.forget(r.id); };
+        try { due = await shares.expireDue({ ended }); } catch (err) { log.warn('[OpenVibe.Connect] expiry sweep failed:', err.message); return []; }
         if (due.length) log.log(`[OpenVibe.Connect] ${due.length} share(s) ended on time`);
         // Webhooks and delivery-log rows past their 72 hours go, delivered or not (CON-15).
         try { const gone = await hooks.sweep(); if (gone) log.log(`[OpenVibe.Connect] ${gone} webhook(s) past 72 hours removed`); } catch (err) { log.warn('[OpenVibe.Connect] webhook sweep failed:', err.message); }

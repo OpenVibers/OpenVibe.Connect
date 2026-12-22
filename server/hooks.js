@@ -10,12 +10,16 @@
  *
  *   create(owner, share, { path, label }) → hook          list(shareId) → hooks       remove(owner, id)
  *   get(id)                                                receive(hook, { method, headers, body }) → { ref }
- *   request(ref) → the stored request with its hook       settle(ref, status)         fail(ref, status, error)
+ *   request(ref) → the stored request with its hook, its handoff admitted       settle(ref, status)    fail(ref, status, error)
  *   live(ref) → until when it may still be handed over (ms), or null: read again right before the handoff
  *   pending(shareId) → its undelivered refs, oldest first (handed over one at a time when its computer connects)
  *   deliveries(shareId, hookId?) → the owner's delivery log            sweep() → rows removed
  *   retire({ shareId }?) → { emptied, dropped }: bodies no one may receive any more are gone (delivered, address/share
  *   closed or past the share's deadline); closing a share runs it for that share right away, the sweep for all
+ *
+ * A handoff request() admits is an attempt until its answer is recorded (attempt_until, migrations/0021): closing its
+ * share or removing its address meanwhile drops its body and provider headers at once, but its payload-free row stays
+ * until then, so settle() or fail() still leaves a true receipt. One that never answers goes once attempt_until passes.
  */
 const crypto = require('crypto');
 const { ids } = require('openvibe-contracts');
@@ -28,6 +32,9 @@ const KEEP_MS = 72 * 3600_000;
 const MAX_BODY = 1024 * 1024;
 const MAX_WAITING = 1000;
 const PER_SHARE = 10;
+// How long after its handoff an attempt's answer may still come: the handoff's own timeout and a margin for the
+// awaits around it (server/edge/proxy.js deliverHook, server/http/hooks.js).
+const ATTEMPT_MARGIN_MS = 60_000;
 // The request headers a webhook keeps: everything but the hop-by-hop headers, forwarding and Cloudflare headers, and
 // credentials (a provider's cookie or Authorization header is not the app's). Signatures and event names are kept.
 const DROP = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding',
@@ -102,6 +109,7 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
     const { db } = s;
     const base = config.baseUrl;
     const key = bodyKey(config.shares && config.shares.sessionSecret);
+    const attemptMs = ((config.shares && Number(config.shares.requestTimeoutMs)) || 120_000) + ATTEMPT_MARGIN_MS;
     const iso = (v) => (v ? new Date(v).toISOString() : null);
     const view = (r, recent) => r && ({
         id: r.id, share_id: r.share_id, url: `${base}/h/${r.id}`, local_path: r.local_path, label: r.label || null, status: r.status,
@@ -152,7 +160,13 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
         const hook = await db.maybe('SELECT * FROM share_hooks WHERE id = $1', [String(id || '')]);
         if (!hook || hook.owner_subject !== owner.subject) throw new HookError(404, 'hook.not_found', 'No such webhook address.');
         await db.exec("UPDATE share_hooks SET status = 'removed', removed_at = now() WHERE id = $1", [hook.id]);
-        await db.exec('DELETE FROM hook_requests WHERE hook_id = $1 AND delivered_at IS NULL', [hook.id]);
+        // Its waiting webhooks go; one whose handoff is still awaiting the app's answer keeps only its payload-free row,
+        // so that answer is still logged truly (the sweep drops it once its attempt is over). Dropped first, then
+        // emptied: an attempt admitted in between is emptied by the second statement.
+        await db.exec('DELETE FROM hook_requests WHERE hook_id = $1 AND delivered_at IS NULL AND (attempt_until IS NULL OR attempt_until <= $2)',
+            [hook.id, new Date(now()).toISOString()]);
+        await db.exec(`UPDATE hook_requests SET body = ''::bytea, headers = '[]'::jsonb
+                        WHERE hook_id = $1 AND delivered_at IS NULL AND (body <> ''::bytea OR headers <> '[]'::jsonb)`, [hook.id]);
         return view({ ...hook, status: 'removed' });
     }
 
@@ -232,7 +246,8 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
 
     /**
      * The stored request a delivery points at, with its hook, its original arrival time and until when it may be handed
-     * over (pass it to the handoff, which checks the clock again); null when it is gone.
+     * over (pass it to the handoff, which checks the clock again); null when it is gone. Returning it admits the
+     * attempt: until the app's answer may still come, a close or removal keeps its payload-free row for the receipt.
      */
     async function request(ref) {
         if (!REF_RE.test(String(ref || ''))) return null;
@@ -245,6 +260,15 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
             log.warn('[OpenVibe.Connect] a webhook body cannot be opened:', err && err.message);
             return null;
         }
+        // Admitted in one statement, only while it is still deliverable: a close or removal that already retired it
+        // (the row gone) or committed first (the share or address no longer open) refuses the handoff.
+        const at = now();
+        const admitted = await db.exec(`UPDATE hook_requests r SET attempt_until = GREATEST(COALESCE(r.attempt_until, $3::timestamptz), $3::timestamptz)
+                                          FROM share_hooks h, shares s
+                                         WHERE r.id = $1 AND h.id = r.hook_id AND s.id = h.share_id AND r.delivered_at IS NULL AND r.expires_at > $2
+                                           AND h.status = 'active' AND s.status = 'active' AND (s.expires_at IS NULL OR s.expires_at > $2)`,
+                                       [r.id, new Date(at).toISOString(), new Date(at + attemptMs).toISOString()]);
+        if (!admitted) return null;
         return { ref: r.id, hookId: r.hook_id, shareId: r.share_id, path: r.local_path, method: r.method, headers: Array.isArray(r.headers) ? r.headers : [], body, eventId: r.event_id || null, receivedAt: iso(r.received_at), until };
     }
 
@@ -322,20 +346,28 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
 
     /**
      * The authoritative retirement: a delivered webhook keeps no body or provider header, and a waiting one on a removed
-     * address, a closed share or a share past its deadline is dropped (its delivery-log rows stay). The sweep runs it for
-     * every share; closing a share runs it for that one share at once ({ shareId }). → { emptied, dropped }
+     * address, a closed share or a share past its deadline is dropped (its delivery-log rows stay). One whose handoff
+     * is still awaiting the app's answer loses its body and provider headers now and keeps its payload-free row until
+     * that attempt is over, so its answer is logged truly; a later run drops it. The sweep runs it for every share;
+     * closing a share runs it for that one share at once ({ shareId }). → { emptied, dropped }
      */
     async function retire({ shareId = null } = {}) {
         const one = shareId == null ? null : String(shareId);
-        const emptied = await db.exec(`UPDATE hook_requests SET body = ''::bytea, headers = '[]'::jsonb
-                                        WHERE delivered_at IS NOT NULL AND (body <> ''::bytea OR headers <> '[]'::jsonb)
-                                          AND ($1::text IS NULL OR hook_id IN (SELECT id FROM share_hooks WHERE share_id = $1::text))`, [one]);
+        const at = new Date(now()).toISOString();
+        const gone = `(h.status <> 'active' OR s.status <> 'active' OR (s.expires_at IS NOT NULL AND s.expires_at <= $1))`;
+        const delivered = await db.exec(`UPDATE hook_requests SET body = ''::bytea, headers = '[]'::jsonb
+                                          WHERE delivered_at IS NOT NULL AND (body <> ''::bytea OR headers <> '[]'::jsonb)
+                                            AND ($1::text IS NULL OR hook_id IN (SELECT id FROM share_hooks WHERE share_id = $1::text))`, [one]);
+        // Dropped first, then emptied: an attempt admitted between the two is emptied by the second statement.
         const dropped = await db.exec(`DELETE FROM hook_requests r USING share_hooks h, shares s
                                         WHERE h.id = r.hook_id AND s.id = h.share_id AND r.delivered_at IS NULL
                                           AND ($2::text IS NULL OR s.id = $2::text)
-                                          AND (h.status <> 'active' OR s.status <> 'active' OR (s.expires_at IS NOT NULL AND s.expires_at <= $1))`,
-                                      [new Date(now()).toISOString(), one]);
-        return { emptied, dropped };
+                                          AND (r.attempt_until IS NULL OR r.attempt_until <= $1) AND ${gone}`, [at, one]);
+        const attempts = await db.exec(`UPDATE hook_requests r SET body = ''::bytea, headers = '[]'::jsonb FROM share_hooks h, shares s
+                                         WHERE h.id = r.hook_id AND s.id = h.share_id AND r.delivered_at IS NULL
+                                           AND (r.body <> ''::bytea OR r.headers <> '[]'::jsonb)
+                                           AND ($2::text IS NULL OR s.id = $2::text) AND ${gone}`, [at, one]);
+        return { emptied: delivered + attempts, dropped };
     }
 
     /**

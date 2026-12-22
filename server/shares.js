@@ -421,7 +421,8 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
 
     async function revoke(owner, id) {
         const share = await owned(owner, id);
-        if (share.status === 'revoked') return share;
+        // Closing again lets go again: if the first close's let-go failed, the owner's retry finishes it then.
+        if (share.status === 'revoked') { await closed(share.id); return share; }
         await db.exec("UPDATE shares SET status = 'revoked', revoked_at = now(), updated_at = now(), policy_version = policy_version + 1 WHERE id = $1", [share.id]);
         await closed(share.id);
         return get(share.id);
@@ -480,12 +481,21 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         return (await db.many('DELETE FROM share_waiters WHERE share_id = $1 RETURNING subject', [shareId])).map((r) => r.subject);
     }
 
-    /** Close every share whose time is up (the sweep in app.js); returns them, so their computers are let go. */
-    async function expireDue() {
+    /**
+     * Close every share whose time is up (the sweep in app.js); returns them. ended(share) lets each one's computer go
+     * as soon as they are closed, before any of their webhooks is let go: the close never waits on that cleanup, and a
+     * failure in one share's cleanup touches no other.
+     */
+    async function expireDue({ ended = null } = {}) {
         const due = await db.many(
             `UPDATE shares SET status = 'revoked', revoked_at = now(), updated_at = now(), policy_version = policy_version + 1
               WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= now() RETURNING id, host`,
         );
+        if (ended) {
+            for (const r of due) {
+                try { ended(r); } catch (err) { log.warn('[OpenVibe.Connect] an ended share\'s computer was not let go here:', err && err.message); }
+            }
+        }
         for (const r of due) await closed(r.id);
         return due;
     }

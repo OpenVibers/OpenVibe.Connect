@@ -329,6 +329,106 @@ const SECRET = 'hook-delivery-secret-0123456789abcdef';
         assert.strictEqual(await kept(stuck.ref), false);
     });
 
+    await check('close-and-admitted-outcomes: a handoff in flight as its share closes or its address goes keeps a payload-free row, so its answer still leaves a true receipt', async () => {
+        const db = t.ctx.s.db;
+        const row = (ref) => db.maybe('SELECT length(body)::int AS n, headers, delivered_at, status FROM hook_requests WHERE id = $1', [ref]);
+        const receipts = (ref) => db.many('SELECT status, error FROM hook_deliveries WHERE request_id = $1 ORDER BY id', [ref]);
+        const sh = await t.makeShare(alex, { label: 'admitted', port: app.port });
+        const h = (await t.get(`/api/v1/shares/${sh.share.id}/hooks`, { as: alex, json: { path: '/webhooks/admitted' } })).json().hook;
+        const post = async (hk, n) => (await t.get(`/h/${hk.id}`, { method: 'POST', body: JSON.stringify({ n }), headers: { 'content-type': 'application/json', 'x-github-event': 'push' } })).json().id;
+        const answered = await post(h, 1);
+        const refused = await post(h, 2);
+        const lost = await post(h, 3);
+        const waiting = await post(h, 4);
+        // Three handoffs are admitted (request(), as both delivery paths do) and still awaiting the app when the owner closes.
+        for (const ref of [answered, refused, lost]) assert.ok(await t.ctx.hooks.request(ref), 'admitted');
+        assert.strictEqual((await t.get(`/api/v1/shares/${sh.share.id}`, { as: alex, method: 'DELETE' })).status, 200);
+        for (const ref of [answered, refused, lost]) {
+            const r = await row(ref);
+            assert.ok(r, 'its payload-free row stays for the answer');
+            assert.deepStrictEqual([r.n, r.headers, r.delivered_at], [0, [], null], 'its body and provider headers are gone at the close');
+            assert.strictEqual(await t.ctx.hooks.request(ref), null, 'and it is no one\'s to receive');
+        }
+        assert.strictEqual(await row(waiting), null, 'a sibling never handed over is dropped at the close, not held by the others');
+        // The app's answers come after the close: each is logged as it was.
+        assert.strictEqual(await t.ctx.hooks.settle(answered, 202), true, 'the answer is recorded');
+        assert.deepStrictEqual((await receipts(answered)).map((d) => d.status), [202], 'a true receipt: delivered');
+        assert.strictEqual(await t.ctx.hooks.fail(refused, 502, 'the app answered 502'), true, 'the refusal is recorded');
+        assert.deepStrictEqual((await receipts(refused)).map((d) => [d.status, d.error]), [[502, 'the app answered 502']], 'a true receipt: refused');
+        const counted = await db.one('SELECT delivered::int AS n, last_status FROM share_hooks WHERE id = $1', [h.id]);
+        assert.deepStrictEqual([counted.n, counted.last_status], [1, 502], 'the address counts the delivery and shows the latest answer');
+        // Once the attempts are over (no answer ever comes for one, as after a restart), the sweep drops what was not delivered.
+        assert.deepStrictEqual(await t.ctx.hooks.retire({ shareId: sh.share.id }), { emptied: 0, dropped: 0 }, 'kept while an answer may still come');
+        await db.exec("UPDATE hook_requests SET attempt_until = now() - interval '1 second' WHERE id = ANY($1)", [[refused, lost]]);
+        await t.ctx.hooks.sweep();
+        assert.strictEqual(await row(refused), null, 'refused and over: gone');
+        assert.strictEqual(await row(lost), null, 'never answered and over: gone');
+        const kept = await row(answered);
+        assert.deepStrictEqual([kept.n, kept.status], [0, 202], 'the delivered one is kept payload-free, like any delivered webhook');
+        assert.strictEqual((await receipts(refused)).length, 1, 'the receipts stay');
+
+        // The same for an address removed while its handoff is in flight (the share stays open).
+        const h2 = (await t.get(`/api/v1/shares/${made.share.id}/hooks`, { as: alex, json: { path: '/webhooks/admitted-removed' } })).json().hook;
+        const inFlight = await post(h2, 5);
+        const queued = await post(h2, 6);
+        assert.ok(await t.ctx.hooks.request(inFlight));
+        assert.strictEqual((await t.get(`/api/v1/shares/${made.share.id}/hooks/${h2.id}`, { as: alex, method: 'DELETE' })).status, 200);
+        const r2 = await row(inFlight);
+        assert.ok(r2, 'removed address: the in-flight row stays');
+        assert.deepStrictEqual([r2.n, r2.headers], [0, []], 'without its body or provider headers');
+        assert.strictEqual(await row(queued), null, 'removed address: the queued one is dropped');
+        assert.strictEqual(await t.ctx.hooks.settle(inFlight, 200), true);
+        assert.deepStrictEqual((await receipts(inFlight)).map((d) => d.status), [200], 'a true receipt after the removal');
+    });
+
+    await check('closing a closed share again finishes a let-go that failed the first time', async () => {
+        const db = t.ctx.s.db;
+        const sh = await t.makeShare(alex, { label: 'close-twice', port: app.port });
+        const h = (await t.get(`/api/v1/shares/${sh.share.id}/hooks`, { as: alex, json: { path: '/webhooks/twice' } })).json().hook;
+        const ref = (await t.get(`/h/${h.id}`, { method: 'POST', body: '{"twice":1}' })).json().id;
+        const kept = async () => Boolean(await db.maybe('SELECT id FROM hook_requests WHERE id = $1', [ref]));
+        const realRetire = t.ctx.hooks.retire;
+        t.ctx.hooks.retire = async () => { throw new Error('synthetic'); };
+        try { assert.strictEqual((await t.get(`/api/v1/shares/${sh.share.id}`, { as: alex, method: 'DELETE' })).status, 200); } finally { t.ctx.hooks.retire = realRetire; }
+        assert.strictEqual(await kept(), true, 'the first let-go failed');
+        assert.strictEqual((await t.get(`/api/v1/shares/${sh.share.id}`, { as: alex, method: 'DELETE' })).status, 200);
+        assert.strictEqual(await kept(), false, 'the owner\'s retry drops it, without waiting for the sweep');
+    });
+
+    await check('shares ending on their deadline let their computers go before any webhook cleanup, and one share\'s failing cleanup leaves the others\'', async () => {
+        const db = t.ctx.s.db;
+        const ending = async (label) => {
+            const sh = await t.makeShare(alex, { label, port: app.port });
+            const h = (await t.get(`/api/v1/shares/${sh.share.id}/hooks`, { as: alex, json: { path: `/webhooks/${label}` } })).json().hook;
+            const c = t.client({ key: sh.key, port: app.port });
+            await c.ready();
+            // Posted once connected: it waits (nothing hands it over here) as the deadline passes.
+            const ref = (await t.get(`/h/${h.id}`, { method: 'POST', body: JSON.stringify({ label }) })).json().id;
+            return { share: sh.share, ref, c };
+        };
+        const a = await ending('ends-a');
+        const b = await ending('ends-b');
+        await db.exec("UPDATE shares SET expires_at = now() - interval '1 second' WHERE id = ANY($1)", [[a.share.id, b.share.id]]);
+        const waitingRow = (ref) => db.maybe('SELECT id FROM hook_requests WHERE id = $1 AND delivered_at IS NULL', [ref]);
+        assert.ok(await waitingRow(a.ref) && await waitingRow(b.ref), 'both wait');
+        const connectedAtCleanup = {};
+        let bAtSweep = 'not run';
+        const realRetire = t.ctx.hooks.retire;
+        t.ctx.hooks.retire = async (o = {}) => {
+            if (o.shareId) connectedAtCleanup[o.shareId] = Boolean(t.ctx.tunnels.get(o.shareId) || t.ctx.tunnels.get(a.share.id) || t.ctx.tunnels.get(b.share.id));
+            if (o.shareId === a.share.id) throw new Error('synthetic');
+            return realRetire(o);
+        };
+        const realSweep = t.ctx.hooks.sweep;
+        t.ctx.hooks.sweep = async () => { bAtSweep = Boolean(await waitingRow(b.ref)); return realSweep(); };
+        let due;
+        try { due = await t.ctx.expireSweep(); } finally { t.ctx.hooks.retire = realRetire; t.ctx.hooks.sweep = realSweep; a.c.stop(); b.c.stop(); }
+        assert.ok(due.some((r) => r.id === a.share.id) && due.some((r) => r.id === b.share.id));
+        assert.deepStrictEqual([connectedAtCleanup[a.share.id], connectedAtCleanup[b.share.id]], [false, false], 'both computers were let go before either cleanup ran');
+        assert.strictEqual(bAtSweep, false, 'the other share\'s body went at its close, before the webhook sweep, though this one\'s cleanup failed');
+        assert.strictEqual(await db.maybe('SELECT id FROM hook_requests WHERE id = $1', [a.ref]), null, 'and the sweep dropped the failed one\'s');
+    });
+
     await check('past the owner\'s deadline, before the sweep marks the share closed: no waiting body reaches its connected computer', async () => {
         const db = t.ctx.s.db;
         const brief = await t.makeShare(alex, { label: 'deadline', port: app.port });
