@@ -132,7 +132,7 @@ function expiresIn(value) {
     return n;
 }
 
-function createShares(s, { config, resolveNamed }) {
+function createShares(s, { config, resolveNamed, onClose = null, log = console }) {
     const { db } = s;
     const domain = config.shares.domain;
     const scheme = config.shares.scheme;
@@ -410,10 +410,23 @@ function createShares(s, { config, resolveNamed }) {
         return revoke({ subject: share.owner_subject }, share.id);
     }
 
+    /**
+     * A share just closed (its owner, its deadline, a report). The closing statement itself already let its webhook
+     * payloads go (migrations/0022_hook_close.sql); this drops the payload-free rows no answer is coming for any more,
+     * now rather than at the next sweep. The share is closed either way: a failure here is a warning, and the sweep is
+     * the backstop for those rows.
+     */
+    async function closed(shareId) {
+        if (!onClose) return;
+        try { await onClose(shareId); } catch (err) { log.warn('[OpenVibe.Connect] a closed share\'s waiting webhooks are left to the sweep:', err && err.message); }
+    }
+
     async function revoke(owner, id) {
         const share = await owned(owner, id);
-        if (share.status === 'revoked') return share;
+        // Closing again lets go again: if the first close's let-go failed, the owner's retry finishes it then.
+        if (share.status === 'revoked') { await closed(share.id); return share; }
         await db.exec("UPDATE shares SET status = 'revoked', revoked_at = now(), updated_at = now(), policy_version = policy_version + 1 WHERE id = $1", [share.id]);
+        await closed(share.id);
         return get(share.id);
     }
 
@@ -446,6 +459,7 @@ function createShares(s, { config, resolveNamed }) {
         if (action === 'close') {
             await db.exec(`UPDATE shares SET status = 'revoked', revoked_at = now(), updated_at = now(), closed_reason = 'report',
                                   policy_version = policy_version + 1 WHERE id = $1 AND status = 'active'`, [r.share_id]);
+            await closed(r.share_id);
             await db.exec(`UPDATE share_reports SET status = 'closed_share', handled_by = $2, handled_at = now() WHERE share_id = $1 AND status = 'open'`, [r.share_id, staff.subject]);
             return { action, share: await get(r.share_id) };
         }
@@ -469,12 +483,33 @@ function createShares(s, { config, resolveNamed }) {
         return (await db.many('DELETE FROM share_waiters WHERE share_id = $1 RETURNING subject', [shareId])).map((r) => r.subject);
     }
 
-    /** Close every share whose time is up (the sweep in app.js); returns them, so their computers are let go. */
-    async function expireDue() {
-        return db.many(
+    /**
+     * Close every share whose time is up (the sweep in app.js); returns them. ended(share) lets each one's computer go
+     * as soon as they are closed, before any of their webhooks is let go: the close never waits on that cleanup, and a
+     * failure in one share's cleanup touches no other.
+     */
+    async function expireDue({ ended = null } = {}) {
+        const due = await db.many(
             `UPDATE shares SET status = 'revoked', revoked_at = now(), updated_at = now(), policy_version = policy_version + 1
               WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= now() RETURNING id, host`,
         );
+        if (ended) {
+            for (const r of due) {
+                try { ended(r); } catch (err) { log.warn('[OpenVibe.Connect] an ended share\'s computer was not let go here:', err && err.message); }
+            }
+        }
+        for (const r of due) await closed(r.id);
+        return due;
+    }
+
+    /**
+     * Milliseconds until the earliest deadline of an open share, by the database's clock (the one expireDue closes by);
+     * null when no open share has one. The sweep in app.js runs again at that moment, so a share closes on time.
+     */
+    async function nextDeadlineIn() {
+        const r = await db.maybe(`SELECT (EXTRACT(EPOCH FROM (min(expires_at) - now())) * 1000)::float8 AS ms
+                                    FROM shares WHERE status = 'active' AND expires_at IS NOT NULL`);
+        return r && r.ms != null ? Number(r.ms) : null;
     }
 
     async function touchConnected(id) { await db.exec('UPDATE shares SET last_connected_at = now() WHERE id = $1', [id]); }
@@ -516,7 +551,7 @@ function createShares(s, { config, resolveNamed }) {
         return false;
     }
 
-    return { create, createEgress, createPreview, createParty, partyMembers, closeParty, list, get, byHost, byKey, byNode, bindNode, setPolicy, rotateKey, revoke, expireDue, report, openReports, handleReport, addWaiter, takeWaiters, touchConnected, flushCounters, visits, allows, view, domain };
+    return { create, createEgress, createPreview, createParty, partyMembers, closeParty, list, get, byHost, byKey, byNode, bindNode, setPolicy, rotateKey, revoke, expireDue, nextDeadlineIn, report, openReports, handleReport, addWaiter, takeWaiters, touchConnected, flushCounters, visits, allows, view, domain };
 }
 
 function iso(v) {
