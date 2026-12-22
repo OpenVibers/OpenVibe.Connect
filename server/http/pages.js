@@ -24,6 +24,7 @@ const { sameOrigin } = require('./principal');
 const { send } = require('../render/layout');
 const views = require('../views');
 const { ShareError } = require('../shares');
+const { createReportLimit } = require('./report-limit');
 
 // One complete description for the front door, at most 160 characters, shared
 // by the meta tags, the JSON-LD and the layout default.
@@ -268,16 +269,9 @@ function createPageRoutes(ctx) {
 
     // ── Reports (CON-9 v0): anyone reports a share; staff read them and close a share. ──────────────────────────────
     const { REPORT_REASONS } = require('../shares');
-    const reportHits = new Map();   // address → times this hour (in memory only; never stored)
-    const overReports = (req) => {
-        const key = String(req.ip || ''), cut = Date.now() - 3600_000;
-        const hits = (reportHits.get(key) || []).filter((t) => t > cut);
-        if (hits.length >= 5) return true;
-        hits.push(Date.now());
-        reportHits.set(key, hits);
-        if (reportHits.size > 10_000) reportHits.delete(reportHits.keys().next().value);
-        return false;
-    };
+    // Five an hour from one network address, counted in memory and forgotten an hour later (server/http/report-limit.js).
+    const reportLimit = createReportLimit({ now: (ctx.s && ctx.s.now) || (() => Date.now()) });
+    const overReports = (req) => reportLimit.over(req.ip);
     r.get('/report', (req, res) => page(req, res, { title: 'Report a share', body: views.reportForm({ host: String(req.query.host || '').slice(0, 200), reasons: REPORT_REASONS, signedIn: signedIn(req) }) }));
     r.post('/report', async (req, res) => {
         const values = { host: req.body.host, reason: req.body.reason, details: req.body.details };
@@ -294,7 +288,7 @@ function createPageRoutes(ctx) {
     });
     // The rules and how a report is handled, with OpenVibe's contact and copyright addresses from Shared (plan 111).
     const legal = require('openvibe-shared/legal');
-    r.get('/rules', (req, res) => page(req, res, { title: 'Rules and reports', description: 'What an OpenVibe Connect share may not be used for, how to report one, and who decides.', body: views.rulesPage({ reasons: REPORT_REASONS, contactEmail: legal.CONTACT_EMAIL, copyrightEmail: legal.CONTACT, domain: config.shares.domain }) }));
+    r.get('/rules', (req, res) => page(req, res, { title: 'Rules and reports', index: true, description: 'What an OpenVibe Connect share may not be used for, how to report one, and who decides.', body: views.rulesPage({ reasons: REPORT_REASONS, contactEmail: legal.CONTACT_EMAIL, copyrightEmail: legal.CONTACT, domain: config.shares.domain, domains: config.shares.domains, perHour: reportLimit.perHour }) }));
     const staffOnly = (req, res) => {
         if (!signedIn(req)) { res.redirect(303, loginTo(req.originalUrl)); return false; }
         if (req.viewer.role !== 'admin') { page(req, res, { title: 'Not found', body: views.notFound() }, 404); return false; }
