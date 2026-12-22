@@ -278,7 +278,10 @@ function createShares(s, { config, resolveNamed }) {
             ? previous : await bindRecipients(named, previous);
         const port = input.port === undefined ? share.local_port : Number(input.port);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new ShareError(422, 'share.invalid_port', 'The port is a number from 1 to 65535.');
-        const note = input.note === undefined ? share.note : purpose(input.note);
+        // note: undefined keeps the column as it is when the row is written, so an edit that leaves it out never puts back
+        // the copy read above over one saved meanwhile (the version only moves when who may open it changes).
+        const keepNote = input.note === undefined;
+        const note = keepNote ? null : purpose(input.note);
         const policyChanged = mode !== share.mode || JSON.stringify(named) !== JSON.stringify(share.named) || !sameBindings(bound, previous);
         // offline_site: undefined keeps it; '' / null clears it (not a policy change: nobody is signed out).
         const keepOffline = input.offline_site === undefined;
@@ -287,12 +290,12 @@ function createShares(s, { config, resolveNamed }) {
         const keepExpiry = input.expires_in === undefined || input.expires_in === 'keep';
         const ttl = keepExpiry ? null : expiresIn(input.expires_in);
         const changed = await db.exec(
-            `UPDATE shares SET mode = $2, named = $3::jsonb, local_port = $4, note = $5, updated_at = now(),
+            `UPDATE shares SET mode = $2, named = $3::jsonb, local_port = $4, note = CASE WHEN $13::boolean THEN note ELSE $5 END, updated_at = now(),
                     policy_version = policy_version + $6,
                     expires_at = CASE WHEN $7::boolean THEN expires_at WHEN $8::int IS NULL THEN NULL ELSE now() + make_interval(secs => $8::int) END,
                     offline_site = CASE WHEN $9::boolean THEN offline_site ELSE $10 END, named_subjects = $11::jsonb
               WHERE id = $1 AND policy_version = $12 AND status = 'active'`,
-            [share.id, mode, JSON.stringify(named), port, note, policyChanged ? 1 : 0, keepExpiry, ttl, keepOffline, offline, JSON.stringify(bound), share.policy_version],
+            [share.id, mode, JSON.stringify(named), port, note, policyChanged ? 1 : 0, keepExpiry, ttl, keepOffline, offline, JSON.stringify(bound), share.policy_version, keepNote],
         );
         if (!changed) throw new ShareError(409, 'share.policy_changed', 'This policy changed. Reload it and try again.');
         return get(share.id);

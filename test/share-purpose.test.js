@@ -36,7 +36,8 @@ const { check, done } = require('./helpers/check');
         assert.strictEqual(e.status, 303);
         const page = await t.share(share.host, '/', { cookie: e.cookie, headers: { accept: 'text/html' } });
         assert.strictEqual(page.status, 503);
-        assert.match(page.text, /What it is for: “My agent portal, for Sam to try”\./);
+        assert.match(page.text, /<p class="for">What it is for: “My agent portal, for Sam to try”<\/p>/);
+        assert.strictEqual(page.headers['cache-control'], 'no-store', 'the waiting page is never kept by a cache');
         const denied = await t.enter(lee, share, '/');
         assert.notStrictEqual(denied.status, 303, 'lee is not let in');
         assert.ok(!denied.grant.text.includes('My agent portal'), 'the "not for you" page keeps it private');
@@ -57,6 +58,76 @@ const { check, done } = require('./helpers/check');
         assert.strictEqual((await t.get(`/api/v1/shares/${share.id}`, { as: kim })).json().share.note, null, 'only spaces clears it');
         const after = await t.get(`/shares/${share.id}`, { as: kim });
         assert.ok(!after.text.includes('class="cn-for"'));
+    });
+
+    await check('edit-orders-and-validation: an edit without the field keeps one saved meanwhile; a refused edit keeps the draft', async () => {
+        await t.get(`/shares/${share.id}/policy`, { as: kim, form: { mode: 'named', named: 'sam', note: 'First words' } });
+        // Another tab saves a new note between this edit's read and its write (the version moves only for who may open it).
+        const db = t.ctx.s.db;
+        const exec = db.exec;
+        db.exec = async function (sql, params) {
+            if (/^\s*UPDATE shares SET mode = /.test(sql)) {
+                db.exec = exec;
+                await exec.call(db, 'UPDATE shares SET note = $2 WHERE id = $1', [share.id, 'Saved in the other tab']);
+            }
+            return exec.call(this, sql, params);
+        };
+        try {
+            const r = await t.get(`/api/v1/shares/${share.id}`, { as: kim, method: 'PATCH', json: { port: 8791 } });
+            assert.ok(r.status < 300, `${r.status} ${r.text.slice(0, 200)}`);
+        } finally { db.exec = exec; }
+        const now = (await t.get(`/api/v1/shares/${share.id}`, { as: kim })).json().share;
+        assert.strictEqual(now.local_port, 8791, 'the port it was asked for is saved');
+        assert.strictEqual(now.note, 'Saved in the other tab', 'the note it did not name stays as the other tab saved it');
+
+        // A port that is not one: nothing is saved, and the words the owner typed stay in the field, not the saved copy.
+        const bad = await t.get(`/shares/${share.id}/policy`, { as: kim, form: { mode: 'named', named: 'sam', note: 'My new words & more', port: '99999' } });
+        assert.strictEqual(bad.status, 422);
+        assert.match(bad.text, /class="cn-error" role="alert">The port is a number from 1 to 65535\./);
+        assert.match(bad.text, /<input name="note" maxlength="200" value="My new words &amp; more"/, 'the draft is still there to save again');
+        assert.match(bad.text, /<p class="cn-for">Saved in the other tab<\/p>/, 'the header still says what is saved');
+        assert.strictEqual((await t.get(`/api/v1/shares/${share.id}`, { as: kim })).json().share.note, 'Saved in the other tab', 'nothing was saved');
+    });
+
+    await check('only a person the gate let in reads it, on the web page; programs and JSON never get it', async () => {
+        const words = 'Tom & Jerry <b>lab</b>';
+        await t.get(`/shares/${share.id}/policy`, { as: kim, form: { mode: 'named', named: 'sam', note: words } });
+        const e = await t.enter(sam, share, '/');
+        const html = await t.share(share.host, '/', { cookie: e.cookie, headers: { accept: 'text/html' } });
+        assert.strictEqual(html.status, 503);
+        assert.ok(html.text.includes('What it is for: “Tom &amp; Jerry &lt;b&gt;lab&lt;/b&gt;”'), 'escaped on the page');
+        assert.ok(!html.text.includes('<b>lab</b>'));
+        assert.strictEqual(html.headers['cache-control'], 'no-store');
+        const json = await t.share(share.host, '/', { cookie: e.cookie, headers: { accept: 'application/json' } });
+        assert.strictEqual(json.status, 503);
+        assert.strictEqual(json.headers['cache-control'], 'no-store');
+        assert.ok(!json.text.includes('Tom') && !json.text.includes('Jerry'), `the JSON answer leaves it out: ${json.text}`);
+        const made = await t.get(`/api/v1/shares/${share.id}/api-keys`, { as: kim, json: { name: 'script', per_minute: 100 } });
+        assert.strictEqual(made.status, 201, made.text);
+        const token = made.json().key;
+        for (const accept of ['application/json', 'text/html']) {
+            const r = await t.share(share.host, '/', { headers: { accept, authorization: `Bearer ${token}` } });
+            assert.strictEqual(r.status, 503, `${accept}: ${r.text.slice(0, 200)}`);
+            assert.ok(!r.text.includes('Tom') && !r.text.includes('Jerry'), `a program with a key never gets it (${accept})`);
+        }
+    });
+
+    await check('waiting-page-wrap: 200 characters without a space wrap inside the card on a phone and on a desktop', async () => {
+        const long = 'x'.repeat(250);
+        const saved = await t.get(`/shares/${share.id}/policy`, { as: kim, form: { mode: 'named', named: 'sam', note: long } });
+        assert.strictEqual(saved.status, 303);
+        assert.strictEqual((await t.get(`/api/v1/shares/${share.id}`, { as: kim })).json().share.note, 'x'.repeat(200), 'kept to 200');
+        const e = await t.enter(sam, share, '/');
+        const html = (await t.share(share.host, '/', { cookie: e.cookie, headers: { accept: 'text/html' } })).text;
+        assert.ok(html.includes(`<p class="for">What it is for: “${'x'.repeat(200)}”</p>`));
+        const css = /<style>([\s\S]*?)<\/style>/.exec(html)[1];
+        // The card is a grid item (min-width 0, so it may shrink to a phone) and its paragraphs break anywhere; no media
+        // query takes either back, so it holds at every width.
+        assert.match(css, /main\{[^}]*max-width:30rem;min-width:0[;}]/);
+        assert.match(css, /(^|\})p\{[^}]*overflow-wrap:anywhere/);
+        assert.match(css, /h1\{[^}]*overflow-wrap:anywhere/);
+        assert.doesNotMatch(css, /overflow-wrap:(normal|break-word)|white-space:(nowrap|pre)/);
+        assert.doesNotMatch(css.replace(/@media \(prefers-color-scheme:dark\)\{:root\{[^}]*\}\}/, ''), /@media/, 'no width rule changes it');
     });
 
     await t.close();

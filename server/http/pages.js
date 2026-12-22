@@ -123,7 +123,9 @@ function createPageRoutes(ctx) {
             return res.redirect(303, `/shares/${encodeURIComponent(share.id)}?saved=1`);
         } catch (err) {
             if (!(err instanceof ShareError)) throw err;
-            return showShare(req, res, share, { error: err.message }, err.status || 422);
+            // What the owner typed for what it is for stays in the field to fix the rest and save again, not the saved copy.
+            const draft = req.body.note === undefined ? {} : { note: String(req.body.note).slice(0, 200) };
+            return showShare(req, res, share, { error: err.message, draft }, err.status || 422);
         }
     });
 
