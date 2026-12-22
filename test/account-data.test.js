@@ -75,11 +75,18 @@ async function startNetworkStub() {
         });
 
         await check('a deletion erases A\'s shares and visits and confirms with counts; B\'s share stays', async () => {
+            // A waiting webhook on A's share (CON-15): erasure leaves no body and no delivery-log row behind.
+            await db.exec("INSERT INTO share_hooks (id, share_id, owner_subject, local_path) VALUES ('hk_01K9AAAAAAAAAAAAAAAAAAAAAA', $1, $2, '/h')", [shareA, A]);
+            await db.exec(`INSERT INTO hook_requests (id, hook_id, method, body, expires_at) VALUES ('hb_erase_waiting00001', 'hk_01K9AAAAAAAAAAAAAAAAAAAAAA', 'POST', $1::bytea, now() + interval '1 hour')`, [Buffer.from('synthetic')]);
+            await db.exec("INSERT INTO hook_deliveries (share_id, hook_id, owner_subject, request_id, method, path, status) VALUES ($1, 'hk_01K9AAAAAAAAAAAAAAAAAAAAAA', $2, 'hb_erase_waiting00001', 'POST', '/h', 503)", [shareA, A]);
             const res = await t.get('/internal/events', { method: 'POST', body: bodyOf(deleteEvent), headers: { 'Content-Type': 'application/json', ...signDeliveryHeaders(bodyOf(deleteEvent), SECRET) } });
             assert.strictEqual(res.status, 200, res.text);
             assert.strictEqual(res.json().outcome, 'erased');
             assert.strictEqual(Number(await db.value('SELECT COUNT(*)::int AS n FROM shares WHERE owner_subject = $1', [A])), 0);
             assert.strictEqual(Number(await db.value('SELECT COUNT(*)::int AS n FROM share_visits WHERE subject = $1', [A])), 0);
+            assert.strictEqual(Number(await db.value("SELECT COUNT(*)::int AS n FROM hook_requests WHERE id = 'hb_erase_waiting00001'")), 0, 'no webhook body is left');
+            assert.strictEqual(Number(await db.value('SELECT COUNT(*)::int AS n FROM hook_deliveries WHERE owner_subject = $1', [A])), 0);
+            assert.strictEqual(await t.ctx.hooks.request('hb_erase_waiting00001'), null);
             assert.strictEqual(Number(await db.value('SELECT COUNT(*)::int AS n FROM shares WHERE owner_subject = $1', [B])), 1);
             const confirmation = stub.calls.find((c) => c.url === `/internal/account-deletions/${DEL}/confirmations`);
             assert.ok(confirmation, 'the confirmation was sent');
