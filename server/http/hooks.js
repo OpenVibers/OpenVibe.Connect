@@ -36,7 +36,7 @@ function createHookRoutes(ctx) {
         const hook = await hooks.get(req.params.id);
         if (!hook || hook.status !== 'active') return answer(res, 404, { error: 'not_found', detail: 'No webhook address here.' });
         const share = await shares.get(hook.share_id);
-        // Its time is up: closed now, even before the sweep marks it (receive() checks all of this again as it commits).
+        // Its time is up: closed now, even before the sweep marks it (receive() checks all of this again, last, before it commits).
         const ended = share && share.expires_at && Date.parse(share.expires_at) <= now();
         if (!share || share.status !== 'active' || ended) return answer(res, 410, { error: 'gone', detail: 'The share this address served is closed.' });
         if (tooMany(hook.id)) return answer(res.set('Retry-After', '60'), 429, { error: 'rate_limited', detail: `At most ${PER_HOOK_MINUTE} webhooks a minute to one address.` });
@@ -46,6 +46,7 @@ function createHookRoutes(ctx) {
         } catch (err) {
             if (err instanceof HookError) {
                 if (err.code === 'hook.queue_full') res.set('Retry-After', '300');
+                else if (err.status === 503) res.set('Retry-After', '30');
                 return answer(res, err.status, { error: err.code, detail: err.message });
             }
             log.warn('[OpenVibe.Connect] webhook not kept:', err && err.message);

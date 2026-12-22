@@ -159,6 +159,16 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
         // the webhook reaches it (handed over on connect, or Events' retry).
         const eventId = ids.newId('event');
         const sealed = sealBody(key, hook.id, ref, buf);
+        // Admission takes what deliverableUntil() hands over: an open address on an open share, before the share's
+        // deadline and before this webhook's own 72 hours. A webhook no one may receive is refused, never answered 202.
+        const refusal = (cur) => {
+            if (!cur || cur.hook_status !== 'active') return new HookError(404, 'not_found', 'No webhook address here.');
+            if (cur.share_status !== 'active' || (cur.share_expires_at && new Date(cur.share_expires_at).getTime() <= now())) {
+                return new HookError(410, 'gone', 'The share this address served is closed.');
+            }
+            if (at.getTime() + KEEP_MS <= now()) return new HookError(503, 'unavailable', 'Try again shortly.');
+            return null;
+        };
         await s.tx(async (t) => {
             // One row lock per share makes the queue cap exact while two providers post at once.
             await t.exec('SELECT id FROM shares WHERE id = $1 FOR UPDATE', [hook.share_id]);
@@ -167,10 +177,8 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
             // answered 202 and then dropped by the retirement. The address row is held so a removal waits for this commit.
             const cur = await t.maybe(`SELECT h.status AS hook_status, s.status AS share_status, s.expires_at AS share_expires_at
                                          FROM share_hooks h JOIN shares s ON s.id = h.share_id WHERE h.id = $1 AND h.share_id = $2 FOR SHARE OF h`, [hook.id, hook.share_id]);
-            if (!cur || cur.hook_status !== 'active') throw new HookError(404, 'not_found', 'No webhook address here.');
-            if (cur.share_status !== 'active' || (cur.share_expires_at && new Date(cur.share_expires_at).getTime() <= now())) {
-                throw new HookError(410, 'gone', 'The share this address served is closed.');
-            }
+            const early = refusal(cur);
+            if (early) throw early;
             const q = await t.one(`SELECT count(*)::int AS n FROM hook_requests r JOIN share_hooks h ON h.id = r.hook_id
                                     WHERE h.share_id = $1 AND r.delivered_at IS NULL AND r.expires_at > $2`, [hook.share_id, at.toISOString()]);
             if (q.n >= MAX_WAITING) throw new HookError(429, 'hook.queue_full', `This share is holding ${MAX_WAITING} webhooks already; they go to the computer first.`);
@@ -185,6 +193,11 @@ function createHooks(s, { config, outbox = null, now = () => Date.now(), log = c
                     payload: { hook_id: hook.id, share_id: hook.share_id, body_ref: ref, method, size: buf.length, content_type: contentType ? String(contentType).slice(0, 200) : null, received_at: at.toISOString() },
                 });
             }
+            // The clock moved while the body was queued: checked again as the last step before the commit (the locks keep
+            // the address and the share as read), so a deadline crossed during intake rolls back the row, the counter
+            // and the event together. The arrival time stays the provider's, as it came in.
+            const late = refusal(cur);
+            if (late) throw late;
         });
         if (outbox && outbox.kick) outbox.kick().catch(() => {});
         return { ref };

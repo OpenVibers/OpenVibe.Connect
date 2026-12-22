@@ -365,6 +365,61 @@ const SECRET = 'hook-delivery-secret-0123456789abcdef';
         assert.strictEqual(ok.status, 202, 'without a deadline it is taken again');
     });
 
+    await check('a deadline crossed while a webhook is being queued refuses it at the commit: no row, event or counter left, and an accepted one keeps its arrival', async () => {
+        const H = 3600_000;
+        const s = t.ctx.s;
+        const db = s.db;
+        const brief = await t.makeShare(alex, { label: 'admission', port: app.port });
+        const h = (await t.get(`/api/v1/shares/${brief.share.id}/hooks`, { as: alex, json: { path: '/webhooks/admission' } })).json().hook;
+        await db.exec("UPDATE shares SET expires_at = now() + interval '1 hour' WHERE id = $1", [brief.share.id]);
+        const state = async () => ({
+            rows: Number(await db.value('SELECT count(*)::int FROM hook_requests WHERE hook_id = $1', [h.id])),
+            events: Number(await db.value("SELECT count(*)::int FROM service_outbox WHERE envelope->'payload'->>'hook_id' = $1", [h.id])),
+            counter: (await t.ctx.hooks.get(h.id)).received,
+            last: (await t.ctx.hooks.get(h.id)).last_received_at,
+        });
+        // The clock jumps by `by` right after the webhook's row is written, inside receive()'s transaction.
+        const during = async (by, fn) => {
+            const realTx = s.tx;
+            s.tx = (f) => realTx((q) => {
+                const real = q.exec;
+                q.exec = async (text, values) => {
+                    const out = await real.call(q, text, values);
+                    if (/INSERT INTO hook_requests/.test(text)) skew = by;
+                    return out;
+                };
+                return f(q);
+            });
+            try { return await fn(); } finally { s.tx = realTx; skew = 0; }
+        };
+        const before = await state();
+        const r = await during(2 * H, () => t.get(`/h/${h.id}`, { method: 'POST', body: '{"during":1}' }));
+        assert.strictEqual(r.status, 410, `the deadline passed before the commit: refused, not acknowledged: ${r.text}`);
+        assert.deepStrictEqual(await state(), before, 'no row, no event, no counter change');
+        const fresh = await t.ctx.hooks.get(h.id);
+        await during(2 * H, () => assert.rejects(t.ctx.hooks.receive(fresh, { method: 'POST', headers: {}, body: '{"during":2}' }), (e) => e.status === 410 && e.code === 'gone'));
+        assert.deepStrictEqual(await state(), before, 'and none through receive() either');
+        // Without a deadline, a webhook whose own 72 hours ran out before its commit is not kept either: try again.
+        await db.exec('UPDATE shares SET expires_at = NULL WHERE id = $1', [brief.share.id]);
+        const stale = await during(72 * H + 60_000, () => t.get(`/h/${h.id}`, { method: 'POST', body: '{"during":3}' }));
+        assert.strictEqual(stale.status, 503, stale.text);
+        assert.strictEqual(stale.headers.get('retry-after'), '30');
+        assert.deepStrictEqual(await state(), before);
+        // A clock that moves without reaching either: kept, dated by its arrival, not by its commit.
+        await db.exec("UPDATE shares SET expires_at = now() + interval '1 hour' WHERE id = $1", [brief.share.id]);
+        const sent = Date.now();
+        const ok = await during(30 * 60_000, () => t.get(`/h/${h.id}`, { method: 'POST', body: '{"during":4}' }));
+        assert.strictEqual(ok.status, 202, ok.text);
+        const row = await db.one('SELECT received_at, expires_at FROM hook_requests WHERE id = $1', [ok.json().id]);
+        const arrived = new Date(row.received_at).getTime();
+        assert.ok(arrived >= sent && arrived < sent + 10 * 60_000, 'the arrival is when it came in');
+        assert.strictEqual(new Date(row.expires_at).getTime(), arrived + 72 * H, 'its 72 hours run from the arrival');
+        const after = await state();
+        assert.deepStrictEqual([after.rows, after.events, after.counter], [1, 1, before.counter + 1]);
+        assert.strictEqual(Date.parse(after.last), arrived);
+        await t.get(`/api/v1/shares/${brief.share.id}/hooks/${h.id}`, { as: alex, method: 'DELETE' });
+    });
+
     await check('a deadline crossed between the lookup and the handoff holds the webhook back, on Events\' path and on connect', async () => {
         const db = t.ctx.s.db;
         const brief = await t.makeShare(alex, { label: 'handoff', port: app.port });
