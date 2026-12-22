@@ -7,7 +7,8 @@
  *   overRate(share)    → Promise<boolean>   one request through the share; true when over its minute
  *   addBytes(owner, n)                      bytes moved for that owner (either direction)
  *   overBytes(owner)   → Promise<boolean>   true when the owner has used today's allowance
- *   sync()             push this process's bytes now        stop()   the last push
+ *   sync()             settle this process's bytes now        stop()   the last settle
+ *   status()           { scope, counting: 'shared' | 'process', failures, since }   for readiness
  *   scope              'process' | 'shared'
  *
  * Process scope (the default: CONNECT_SHARED_LIMITS unset). Counted in this process's memory, which is right only
@@ -15,24 +16,66 @@
  *
  * Shared scope (CONNECT_SHARED_LIMITS=1, needs VALKEY_URL). Every replica counts together on Valkey:
  *   - requests use openvibe-sdk/limits' Valkey store (one atomic check-and-count per request, fixed minutes);
- *   - bytes: each process adds what it moved to the owner's daily total (INCRBY) about once a second and reads the
- *     total back, so an owner over the allowance is refused on every replica within about a second.
- * A Valkey error never blocks a share and never opens a limit: that request, or those bytes, count in this process.
+ *   - bytes: each process keeps its own running total per owner and UTC day and writes it, about once a second, into
+ *     its own field of the owner's day hash (a script keeps the larger value, so a retry, a late reply or a second
+ *     write never adds the same bytes twice), then reads what the other replicas wrote. An owner over the allowance
+ *     is refused on every replica within about a second. Bytes moved before midnight are settled on their own day,
+ *     and stop() waits for a write already on its way before the last one.
+ * Every wait on Valkey is bounded (waitMs). A Valkey error or a slow answer never blocks a share and never opens a
+ * limit: that request is counted in this process, and an owner's bytes stay counted here until Valkey has them.
+ * status() says when the limits are counted in this process because Valkey failed.
  */
+const crypto = require('node:crypto');
 const { createValkeyLimitStore } = require('openvibe-sdk/limits');
 
 const DAY_TTL_S = 2 * 86400;
+// KEYS[1] the owner's day hash; ARGV: this replica's field, its running total, the TTL. Keeps the larger total and
+// returns { every replica's sum, this replica's stored total } as strings.
+const BYTES_SCRIPT = `
+local cur = tonumber(redis.call('HGET', KEYS[1], ARGV[1]) or '0')
+local v = tonumber(ARGV[2])
+if v > cur then redis.call('HSET', KEYS[1], ARGV[1], ARGV[2]); cur = v end
+if cur > 0 then redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3])) end
+local sum = 0
+for _, x in ipairs(redis.call('HVALS', KEYS[1])) do sum = sum + tonumber(x) end
+return { tostring(sum), tostring(cur) }
+`;
 
-function createShareLimits({ config, valkey = null, log = console, now = () => Date.now(), syncMs = 1000 }) {
+function createShareLimits({
+    config, valkey = null, log = console, now = () => Date.now(), syncMs = 1000, waitMs = 250,
+    setTimer = setTimeout, clearTimer = clearTimeout, replica = crypto.randomUUID(),
+}) {
     const shared = Boolean(config.shares.sharedLimits && valkey);
     const perMinute = config.shares.perMinute;
     const perDay = config.shares.bytesPerDay;
     const store = shared ? createValkeyLimitStore(valkey) : null;
+    const client = shared ? valkey.client : null;
+    if (client && typeof client.ovShareBytes !== 'function') client.defineCommand('ovShareBytes', { lua: BYTES_SCRIPT });
     const today = () => new Date(now()).toISOString().slice(0, 10);
-    let failures = 0;
+
+    // Since when (and how often) Valkey failed; null since a later call worked again. During a failure a request
+    // asks Valkey again at most once per syncMs, so the outage does not add waitMs to every request.
+    const health = { failures: 0, since: null, retryAt: 0 };
     function failed(what, err) {
-        failures++;
-        if (failures === 1 || failures % 100 === 0) log.warn(`[OpenVibe.Connect] shared share limits failed (${what}: ${err.message}); counting in this process`);
+        health.failures++;
+        if (health.since === null) health.since = now();
+        health.retryAt = now() + syncMs;
+        if (health.failures === 1 || health.failures % 100 === 0) log.warn(`[OpenVibe.Connect] shared share limits failed (${what}: ${err.message}); counting in this process`);
+    }
+    function worked() {
+        if (health.since !== null && log.info) log.info('[OpenVibe.Connect] shared share limits answer again; counting on Valkey');
+        health.since = null;
+    }
+    /** A Valkey call that answers within waitMs or counts as failed (a late answer is ignored). */
+    function bounded(call) {
+        let timer;
+        const answer = new Promise((resolve) => resolve(call()));
+        const late = new Promise((_, reject) => {
+            timer = setTimer(() => reject(new Error(`no answer within ${waitMs} ms`)), waitMs);
+            if (timer && timer.unref) timer.unref();
+        });
+        answer.catch(() => {});
+        return Promise.race([answer, late]).finally(() => clearTimer(timer));
     }
 
     // This process's own minute per share: the process scope, and the fallback when Valkey fails.
@@ -45,9 +88,10 @@ function createShareLimits({ config, valkey = null, log = console, now = () => D
         return w.count > perMinute;
     }
     async function overRate(share) {
-        if (!store) return overRateHere(share.id);
+        if (!store || (health.since !== null && now() < health.retryAt)) return overRateHere(share.id);
         try {
-            const r = await store.hit('share', share.id, [['minute', perMinute, 60]], Math.floor(now() / 1000));
+            const r = await bounded(() => store.hit('share', share.id, [['minute', perMinute, 60]], Math.floor(now() / 1000)));
+            worked();
             return Boolean(r && r.limited);
         } catch (err) {
             failed('requests', err);
@@ -55,57 +99,82 @@ function createShareLimits({ config, valkey = null, log = console, now = () => D
         }
     }
 
-    // owner subject → { day, total: the shared total last read (or 0), pending: not pushed yet, inflight, readAt }
-    const owners = new Map();
-    function entry(owner) {
-        const d = today();
-        let e = owners.get(owner);
-        if (!e || e.day !== d) { e = { day: d, total: 0, pending: 0, inflight: 0, readAt: 0 }; owners.set(owner, e); }
+    // `${day}\n${owner}` → { owner, day, mine: every byte this process moved, settled: the part Valkey holds,
+    //                         others: what the other replicas had moved at the last answer, readAt, busy }
+    const entries = new Map();
+    let current = null;
+    function entry(owner, d = today()) {
+        if (d !== current) {
+            current = d;
+            // In this process only, an earlier day is over; shared, sync() drops it once Valkey holds its bytes.
+            if (!shared) entries.clear();
+        }
+        const k = `${d}\n${owner}`;
+        let e = entries.get(k);
+        if (!e) { e = { owner, day: d, mine: 0, settled: 0, others: 0, readAt: -Infinity, busy: null }; entries.set(k, e); }
         return e;
     }
-    const bytesKey = (day, owner) => valkey.key('bytes', day, owner);
-    function addBytes(owner, n) { if (n > 0) entry(owner).pending += n; }
-    async function overBytes(owner) {
-        const e = entry(owner);
-        if (shared && now() - e.readAt >= syncMs) {
-            e.readAt = now();
-            try { e.total = Math.max(e.total, Number(await valkey.client.get(bytesKey(e.day, owner))) || 0); } catch (err) { failed('bytes', err); }
-        }
-        return e.total + e.pending + e.inflight >= perDay;
+    function addBytes(owner, n) { if (n > 0) entry(owner).mine += n; }
+
+    /** Write this process's running total for one owner and day, and read the other replicas' (one at a time). */
+    function settle(e) {
+        if (e.busy) return e.busy;
+        const value = e.mine;
+        e.readAt = now();
+        e.busy = (async () => {
+            try {
+                const r = await bounded(() => client.ovShareBytes(1, valkey.key('share-bytes', e.day, e.owner), replica, String(value), String(DAY_TTL_S)));
+                const sum = Number(r[0]); const stored = Number(r[1]);
+                if (!Number.isFinite(sum) || !Number.isFinite(stored)) throw new Error('unexpected answer');
+                e.settled = Math.max(e.settled, stored);
+                e.others = Math.max(0, sum - stored);
+                worked();
+            } catch (err) {
+                failed('bytes', err);
+            } finally {
+                e.busy = null;
+            }
+        })();
+        return e.busy;
     }
 
-    async function push(owner, e) {
-        const n = e.pending;
-        e.pending = 0;
-        e.inflight += n;
-        try {
-            const key = bytesKey(e.day, owner);
-            const total = Number(await valkey.client.incrby(key, n));
-            await valkey.client.expire(key, DAY_TTL_S);
-            e.total = Math.max(e.total, total);
-            e.readAt = now();
-        } catch (err) {
-            e.pending += n;
-            failed('bytes', err);
-        } finally {
-            e.inflight -= n;
-        }
+    async function overBytes(owner) {
+        const e = entry(owner);
+        if (shared && now() - e.readAt >= syncMs && !(health.since !== null && now() < health.retryAt)) await settle(e);
+        return e.others + e.mine >= perDay;
     }
+
     async function sync() {
         if (!shared) return;
         const d = today();
-        const work = [];
-        for (const [owner, e] of owners) {
-            if (e.day !== d) owners.delete(owner);
-            else if (e.pending) work.push(push(owner, e));
-        }
-        await Promise.all(work);
+        await Promise.all([...entries].map(async ([k, e]) => {
+            if (e.busy) await e.busy;
+            if (e.mine > e.settled) await settle(e);
+            if (e.day === d || e.day === current) return;
+            if (e.settled >= e.mine) entries.delete(k);
+            else if (Date.parse(d) - Date.parse(e.day) >= DAY_TTL_S * 1000) {
+                // Its key has expired by now: nothing left to settle it against.
+                entries.delete(k);
+                log.warn(`[OpenVibe.Connect] shared share limits: ${e.mine - e.settled} bytes of ${e.day} never reached Valkey`);
+            }
+        }));
     }
     const timer = shared ? setInterval(() => { sync().catch(() => {}); }, syncMs) : null;
     if (timer) timer.unref();
-    function stop() { if (timer) clearInterval(timer); return sync(); }
+    async function stop() {
+        if (timer) clearInterval(timer);
+        await sync();
+        let left = 0;
+        for (const e of entries.values()) left += Math.max(0, e.mine - e.settled);
+        if (left) log.warn(`[OpenVibe.Connect] shared share limits: ${left} bytes not settled on Valkey at stop`);
+    }
 
-    return { overRate, addBytes, overBytes, sync, stop, scope: shared ? 'shared' : 'process' };
+    function status() {
+        const counting = shared && health.since === null ? 'shared' : 'process';
+        return { scope: shared ? 'shared' : 'process', counting, failures: health.failures, since: health.since === null ? null : new Date(health.since).toISOString() };
+    }
+
+    return { overRate, addBytes, overBytes, sync, stop, status, scope: shared ? 'shared' : 'process' };
 }
 
 module.exports = { createShareLimits };
