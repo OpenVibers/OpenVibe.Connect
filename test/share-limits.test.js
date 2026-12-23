@@ -658,6 +658,82 @@ const K = 1024;
         assert.equal(ready.checks.share_limits.detail.counters.bytes.counting, 'process');
     });
 
+    await check('off: stop says nothing about Valkey, which this process never uses', async () => {
+        const warned = [];
+        const a = createShareLimits({ config: config(), now, log: { warn: (m) => warned.push(m) } });
+        a.addBytes('sub_alex', 500 * K);
+        assert.equal(await a.overRate(share), false);
+        await a.stop();
+        assert.deepEqual(warned, [], 'no "bytes not settled on Valkey" warning at every restart of a single process');
+    });
+
+    await check('on: what other replicas moved today stays counted when Valkey loses the day\'s key (evicted, restarted empty)', async () => {
+        clock = Date.parse('2026-12-23T10:00:05Z');
+        const { valkey, data } = fakeValkey();
+        const a = on(valkey); const b = on(valkey);
+        b.addBytes('sub_alex', 900 * K);
+        await b.sync();
+        a.addBytes('sub_alex', 100 * K);
+        assert.equal(await a.overBytes('sub_alex'), false, '1000 KiB of 1024');
+        data.clear();
+        a.addBytes('sub_alex', 100 * K);
+        clock += 1000;
+        assert.equal(await a.overBytes('sub_alex'), true, 'B\'s 900 KiB still count: 1100 KiB is over the day');
+        await a.stop(); await b.stop();
+    });
+
+    await check('the edge opens no stream for a visitor who left while the share limits were asked (HTTP and WebSocket)', async () => {
+        const { EventEmitter } = require('node:events');
+        const { createProxy } = require('../server/edge/proxy');
+        const cfg = config({ CONNECT_SHARED_LIMITS: '1' });
+        const sh = { id: 'shr_gone', owner_subject: 'sub_alex', host: 'agents--alex-dev.openvibe.link', status: 'active', policy_version: 1, local_port: 8080 };
+        const opened = [];
+        const tunnel = { busy: false, congested: false, streams: new Map(), clientInfo: null, open(h) { opened.push(h); this.streams.set(opened.length, h); return opened.length; }, send() {}, data() {}, end() {}, abort(id) { this.streams.delete(id); }, release(id) { this.streams.delete(id); } };
+        const asked = [];
+        // The limits answer only when the test says so, as Valkey does after its round trip.
+        const limits = { overRate: () => new Promise((resolve) => asked.push(resolve)), overBytes: async () => false, addBytes() {}, stop: async () => {}, scope: 'shared' };
+        const proxy = createProxy({
+            config: cfg, log: quiet, limits, tunnels: { get: () => tunnel },
+            shares: { byHost: async () => sh },
+            gate: { splitCookies: () => ({ ours: 'cookie', rest: '' }), verify: () => ({ subject: 'sub_bob', username: 'bob' }) },
+        });
+        const waitAsked = async () => { for (let i = 0; i < 50 && !asked.length; i++) await turn(1); assert.equal(asked.length, 1, 'the limits were asked'); };
+        const rawSocket = () => Object.assign(new EventEmitter(), { destroyed: false, readableEnded: false, remoteAddress: '127.0.0.1', write() { return true; }, end() { this.destroyed = true; }, destroy() { this.destroyed = true; }, pause() {}, resume() {} });
+
+        for (const leave of ['close', 'end']) {
+            // A WebSocket upgrade: the visitor closes (or sends its end) during the wait.
+            const socket = rawSocket();
+            const req = { method: 'GET', url: '/ws', headers: { host: sh.host, cookie: 'ovc=x', upgrade: 'websocket', connection: 'Upgrade' }, rawHeaders: ['Host', sh.host], socket };
+            const going = proxy.upgrade(req, socket, Buffer.alloc(0));
+            await waitAsked();
+            if (leave === 'close') { socket.destroyed = true; socket.emit('close'); } else { socket.readableEnded = true; socket.emit('end'); }
+            asked.shift()(false);
+            await going;
+            assert.equal(opened.length, 0, `no stream to the app for an upgrade whose visitor left (${leave})`);
+            assert.equal(tunnel.streams.size, 0);
+        }
+
+        // An HTTP request: the connection closes during the wait.
+        const socket = rawSocket();
+        const req = Object.assign(new EventEmitter(), { method: 'GET', url: '/sse', headers: { host: sh.host, cookie: 'ovc=x', accept: 'text/event-stream' }, rawHeaders: ['Host', sh.host], socket });
+        const res = Object.assign(new EventEmitter(), { destroyed: false, headersSent: false, writableFinished: false, writeHead() { this.headersSent = true; }, write() { return true; }, end() {}, setHeader() {}, getHeader() {} });
+        const going = proxy.handle(req, res);
+        await waitAsked();
+        socket.destroyed = true; res.destroyed = true; res.emit('close');
+        asked.shift()(false);
+        await going;
+        assert.equal(opened.length, 0, 'no stream to the app for a request whose visitor left');
+
+        // The same visitor, still there: the stream opens (the check above is not one that refuses everyone).
+        const here = rawSocket();
+        const live = proxy.upgrade({ method: 'GET', url: '/ws', headers: { host: sh.host, cookie: 'ovc=x' }, rawHeaders: ['Host', sh.host], socket: here }, here, Buffer.alloc(0));
+        await waitAsked();
+        asked.shift()(false);
+        await live;
+        assert.equal(opened.length, 1, 'a visitor still connected gets its stream');
+        await proxy.stop();
+    });
+
     await check('the production script ran without an error in every check', async () => {
         assert.deepEqual(scriptErrors.map((e) => e.message), []);
     });

@@ -238,7 +238,9 @@ function createShareLimits({
             try {
                 const r = await count([valkey.key('share-bytes', e.day, e.owner)], value, DAY_TTL_S, 0);
                 e.settled = Math.max(e.settled, r.mine);
-                e.others = Math.max(0, r.sum - r.mine);
+                // The other replicas' totals only grow in a day: a smaller sum (the key evicted, Valkey restarted
+                // empty) never gives back what they had moved.
+                e.others = Math.max(e.others, r.sum - r.mine);
                 e.failed = false;
                 worked('bytes');
             } catch (err) {
@@ -306,6 +308,8 @@ function createShareLimits({
     if (timer) timer.unref();
     async function stop() {
         if (timer) clearInterval(timer);
+        // Process scope: nothing goes to Valkey, so nothing is left unsettled.
+        if (!shared) return;
         await sync();
         let left = 0;
         for (const e of entries.values()) left += Math.max(0, e.mine - e.settled);

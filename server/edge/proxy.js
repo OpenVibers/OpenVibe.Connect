@@ -357,6 +357,9 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
 
         const admitted = await admit(req, res, share, url);
         if (!admitted) return;
+        // The visitor may have left while admit waited (the share limits on Valkey, a key or token lookup): its close
+        // has fired already, so nothing would abort a stream opened now and the app would keep it.
+        if (visitorGone(req.socket)) return;
         const { who, tunnel } = admitted;
         visit(share, who);
         const rec = inspector.begin(share.id, { method: req.method, path: url, who });
@@ -457,6 +460,8 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         if (!share) return;
         const admitted = await admit(req, fake, share, String(req.url || '/'));
         if (!admitted) return;
+        // As in handle: a visitor who left during admit gets no stream (its close and end have fired already).
+        if (visitorGone(socket)) { socket.destroy(); return; }
         const { who, tunnel } = admitted;
         visit(share, who);
         const rec = inspector.begin(share.id, { method: req.method, path: String(req.url || '/'), who, ws: true });
@@ -588,6 +593,9 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
 
     return { handle, upgrade, isShareHost, flush, forget, denied, stop, responseHeaders, forwardHeaders, deliverHook, fetchThrough, inspector, limits: shareLimits };
 }
+
+/** The visitor's connection closed, or it sent its end (an upgrade's socket stays half open after that). */
+function visitorGone(socket) { return Boolean(!socket || socket.destroyed || socket.readableEnded); }
 
 /** Write an HTTP answer straight to an upgrade's socket (the gate's 302/401/404/502 before any tunnel opens). */
 function rawResponder(socket) {
