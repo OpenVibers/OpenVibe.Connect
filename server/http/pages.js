@@ -264,7 +264,7 @@ function createPageRoutes(ctx) {
             const ownerLabel = await ctx.ownerLabel(share);
             return page(req, res, { title: 'Not for you', body: views.grantDenied({ share, viewer: req.viewer, ownerLabel }) }, 403);
         }
-        const code = gate.mintCode({ shareId: share.id, subject: req.viewer.subject, username: req.viewer.username, host: share.host });
+        const code = gate.mintCode({ shareId: share.id, subject: req.viewer.subject, username: req.viewer.username, host: share.host, policyVersion: share.policy_version });
         res.set('Referrer-Policy', 'no-referrer');
         return res.redirect(303, `${share.url}/__ovc/callback?code=${encodeURIComponent(code)}&next=${encodeURIComponent(next)}`);
     });

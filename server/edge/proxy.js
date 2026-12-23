@@ -202,8 +202,8 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         return undefined;
     }
 
-    /** The share, the person and the tunnel for a request, or an answer already sent. */
-    async function admit(req, res, share, parsedPath) {
+    /** The share, the person and the tunnel for a request, or an answer already sent. `upgrade`: a WebSocket handshake. */
+    async function admit(req, res, share, parsedPath, { upgrade: handshake = false } = {}) {
         if (share.link_egress) {
             if (!await require('../link-egress').createEgressAuth({ config, fetchImpl }).open(share, req)) {
                 sendProblem(req, res, 403, 'egress.refused', 'Connection refused', 'This session cannot use that computer.');
@@ -219,7 +219,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         // An API key (CON-16) passes without signing in; a wrong or revoked one is refused, never sent to sign in.
         const bearer = /^Bearer\s+(ovsk_\S+)$/i.exec(String(req.headers.authorization || ''));
         let who = null;
-        let person = false; // let in by the gate's own cookie: a person in a browser, not a program with a token
+        let person = false; // let in by the gate's own cookie: a person in a browser page, not a program or a WebSocket
         if (bearer && apiKeys) {
             const key = await apiKeys.check(share, bearer[1]);
             if (!key) { sendProblem(req, res, 401, 'bad_key', 'That key does not open this share', 'The API key is wrong, revoked, or for another share.', { json: { error: 'bad_key' } }); return null; }
@@ -242,7 +242,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         } else {
             const { ours } = gate.splitCookies(req.headers.cookie);
             who = ours ? gate.verify(ours, share) : null;
-            person = Boolean(who);
+            person = Boolean(who) && !handshake;
         }
         if (!who) {
             const url = grantUrl(share, parsedPath);
@@ -339,7 +339,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
 
         if (path === '/__ovc/callback') {
             const q = new URL(url, 'http://x').searchParams;
-            const v = gate.redeemCode(q.get('code'), share.id, share.host);
+            const v = gate.redeemCode(q.get('code'), share.id, share.host, share.policy_version);
             if (!v) return sendPage(res, 400, 'That link ran out', 'Sign-in links work once, for a minute.', { link: { href: grantUrl(share, q.get('next') || '/'), text: 'Try again' } });
             const cookie = gate.sign({ shareId: share.id, subject: v.subject, username: v.username, policyVersion: share.policy_version, host: share.host });
             res.writeHead(303, { location: gate.safeNext(q.get('next')), 'set-cookie': gate.cookieHeader(cookie), 'cache-control': 'no-store', 'cloudflare-cdn-cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
@@ -471,7 +471,8 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         const fake = rawResponder(socket);
         const share = await resolve(req, fake);
         if (!share) return;
-        const admitted = await admit(req, fake, share, String(req.url || '/'));
+        // A refused handshake may still get the gate's page (an HTML Accept), but never what the share is for.
+        const admitted = await admit(req, fake, share, String(req.url || '/'), { upgrade: true });
         if (!admitted) return;
         const { who, tunnel } = admitted;
         visit(share, who);

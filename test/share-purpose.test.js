@@ -6,6 +6,7 @@
  *   node test/share-purpose.test.js
  */
 const assert = require('assert');
+const net = require('net');
 const { boot } = require('./helpers/boot');
 const { check, done } = require('./helpers/check');
 
@@ -128,6 +129,63 @@ const { check, done } = require('./helpers/check');
         assert.match(css, /h1\{[^}]*overflow-wrap:anywhere/);
         assert.doesNotMatch(css, /overflow-wrap:(normal|break-word)|white-space:(nowrap|pre)/);
         assert.doesNotMatch(css.replace(/@media \(prefers-color-scheme:dark\)\{:root\{[^}]*\}\}/, ''), /@media/, 'no width rule changes it');
+    });
+
+    await check('grant-version: a code issued before its holder is removed gives no cookie, so not the note either', async () => {
+        await t.get(`/shares/${share.id}/policy`, { as: kim, form: { mode: 'named', named: 'sam', note: 'Only for Sam' } });
+        const g = await t.get(`/grant?share=${encodeURIComponent(share.id)}&next=%2F`, { as: sam });
+        assert.strictEqual(g.status, 303, 'sam is let in and gets a code');
+        const loc = new URL(g.headers.get('location'));
+        // Before sam's browser swaps the code, the owner takes sam off and names lee instead.
+        const removed = await t.get(`/shares/${share.id}/policy`, { as: kim, form: { mode: 'named', named: 'lee', note: 'Only for Sam' } });
+        assert.strictEqual(removed.status, 303);
+        const cb = await t.share(share.host, `${loc.pathname}${loc.search}`);
+        assert.strictEqual(cb.status, 400, 'the code from the old policy is refused');
+        assert.ok(!cb.headers['set-cookie'], 'and no cookie for the new policy is set');
+        assert.ok(!cb.text.includes('Only for Sam'));
+        const again = await t.enter(sam, share, '/');
+        assert.notStrictEqual(again.status, 303, 'a fresh grant refuses sam too');
+        // Someone the new policy lets in still gets through, and reads it.
+        const lees = await t.enter(lee, share, '/');
+        assert.strictEqual(lees.status, 303);
+        const page = await t.share(share.host, '/', { cookie: lees.cookie, headers: { accept: 'text/html' } });
+        assert.ok(page.text.includes('What it is for: “Only for Sam”'));
+    });
+
+    await check('ws-upgrade: a refused WebSocket handshake never carries the note, even with a good cookie and an HTML Accept', async () => {
+        const e = await t.enter(lee, share, '/');
+        assert.strictEqual(e.status, 303);
+        const html = await t.share(share.host, '/ws', { cookie: e.cookie, headers: { accept: 'text/html' } });
+        assert.ok(html.text.includes('What it is for: “Only for Sam”'), 'the same person reads it on the web page');
+        const raw = await new Promise((resolve, reject) => {
+            const chunks = [];
+            const s = net.connect(t.port, '127.0.0.1', () => s.write(`GET /ws HTTP/1.1\r\nHost: ${share.host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nAccept: text/html\r\nCookie: ${e.cookie}\r\n\r\n`));
+            s.on('data', (c) => chunks.push(c));
+            s.on('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+            s.on('error', reject);
+        });
+        assert.match(raw, /^HTTP\/1\.1 503 /, raw.slice(0, 200));
+        assert.ok(!raw.includes('Only for Sam') && !raw.includes('What it is for'), 'the handshake\'s answer leaves it out');
+    });
+
+    await check('edit-orders: a note-only edit keeps a port saved meanwhile', async () => {
+        const db = t.ctx.s.db;
+        const exec = db.exec;
+        // Another tab saves a new port between this edit's read and its write (a port change does not move the version).
+        db.exec = async function (sql, params) {
+            if (/^\s*UPDATE shares SET mode = /.test(sql)) {
+                db.exec = exec;
+                await exec.call(db, 'UPDATE shares SET local_port = $2 WHERE id = $1', [share.id, 9123]);
+            }
+            return exec.call(this, sql, params);
+        };
+        try {
+            const r = await t.get(`/api/v1/shares/${share.id}`, { as: kim, method: 'PATCH', json: { note: 'Words only' } });
+            assert.ok(r.status < 300, `${r.status} ${r.text.slice(0, 200)}`);
+        } finally { db.exec = exec; }
+        const now = (await t.get(`/api/v1/shares/${share.id}`, { as: kim })).json().share;
+        assert.strictEqual(now.note, 'Words only', 'the note it was asked for is saved');
+        assert.strictEqual(now.local_port, 9123, 'the port it did not name stays as the other tab saved it');
     });
 
     await t.close();
