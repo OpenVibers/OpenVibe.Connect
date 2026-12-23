@@ -270,9 +270,10 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             // the moment its computer is back; when it was last connected says how long the wait may be.
             const last = share.last_connected_at ? ` It was last connected ${ago(share.last_connected_at, now())}.` : '';
             // What it is for, in its owner's words, on the web page only and only for a person the gate let in: never in
-            // the JSON a program (API key, MCP sign-in, delegated token) or a WebSocket gets.
+            // the JSON a program (API key, MCP sign-in, delegated token) or a WebSocket gets; and never a note saved
+            // before it was shown to anyone but its owner (note_shown, migrations/0023_share_note_shown.sql).
             sendProblem(req, res, 503, 'offline', 'The computer is not connected', `Nothing is connected to ${share.host} right now.${last} If it is yours, start ov-connect on your computer.`, {
-                purpose: person && share.note ? share.note : '',
+                purpose: person && share.note && share.note_shown ? share.note : '',
                 link: { href: `${config.baseUrl}/shares/${share.id}`, text: 'Open the share page' }, headers: { 'retry-after': '10' },
                 refresh: 10, note: 'This page asks again every 10 seconds and opens the app as soon as the computer is back.',
                 notify: who && who.subject ? '/__ovc/notify' : '',

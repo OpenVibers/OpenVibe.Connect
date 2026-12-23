@@ -188,6 +188,47 @@ const { check, done } = require('./helpers/check');
         assert.strictEqual(now.local_port, 9123, 'the port it did not name stays as the other tab saved it');
     });
 
+    await check('born-before: a note saved before visitors could read it stays the owner\'s until they save it where that is said', async () => {
+        const made = await t.get('/api/v1/shares', { as: kim, json: { label: 'older', port: 8800, mode: 'named', named: ['sam'] } });
+        assert.strictEqual(made.status, 201, made.text);
+        const older = made.json().share;
+        // What the running release's PATCH { note } writes: the column alone, when only its owner ever saw it.
+        await t.ctx.s.db.exec('UPDATE shares SET note = $2 WHERE id = $1', [older.id, 'Payroll check, do not tell Sam']);
+        t.ctx.proxy.forget(older.host);
+        const e = await t.enter(sam, older, '/');
+        assert.strictEqual(e.status, 303);
+        const before = await t.share(older.host, '/', { cookie: e.cookie, headers: { accept: 'text/html' } });
+        assert.strictEqual(before.status, 503);
+        assert.ok(!before.text.includes('Payroll') && !before.text.includes('What it is for'), 'sam does not read a note written for the owner alone');
+        const own = await t.get(`/shares/${older.id}`, { as: kim });
+        assert.match(own.text, /<p class="cn-for">Payroll check, do not tell Sam<\/p>/, 'the owner still sees it');
+        assert.match(own.text, /Only you see this for now/, 'and is told who reads it');
+        // An edit that does not name the note leaves it the owner's.
+        const port = await t.get(`/api/v1/shares/${older.id}`, { as: kim, method: 'PATCH', json: { port: 8801 } });
+        assert.strictEqual(port.status, 200, port.text);
+        const still = await t.share(older.host, '/', { cookie: e.cookie, headers: { accept: 'text/html' } });
+        assert.ok(!still.text.includes('Payroll'), 'still the owner\'s after a port change');
+        // Saved on the form that says who reads it, the people let in read it.
+        const saved = await t.get(`/shares/${older.id}/policy`, { as: kim, form: { mode: 'named', named: 'sam', note: 'Payroll check' } });
+        assert.strictEqual(saved.status, 303);
+        const after = await t.share(older.host, '/', { cookie: e.cookie, headers: { accept: 'text/html' } });
+        assert.ok(after.text.includes('What it is for: “Payroll check”'), after.text.slice(0, 300));
+        assert.doesNotMatch((await t.get(`/shares/${older.id}`, { as: kim })).text, /Only you see this for now/);
+    });
+
+    await check('falsy: false, 0 and an empty string clear the note, as they always did, never the words "false" or "0"', async () => {
+        await t.get(`/api/v1/shares/${share.id}`, { as: kim, method: 'PATCH', json: { note: 'Something' } });
+        for (const note of [false, 0, '']) {
+            await t.get(`/api/v1/shares/${share.id}`, { as: kim, method: 'PATCH', json: { note: 'Something' } });
+            const r = await t.get(`/api/v1/shares/${share.id}`, { as: kim, method: 'PATCH', json: { note } });
+            assert.strictEqual(r.status, 200, r.text);
+            assert.strictEqual(r.json().share.note, null, `PATCH { note: ${JSON.stringify(note)} } clears it`);
+        }
+        const made = await t.get('/api/v1/shares', { as: kim, json: { label: 'zero', port: 8802, mode: 'owner', note: 0 } });
+        assert.strictEqual(made.status, 201, made.text);
+        assert.strictEqual(made.json().share.note, null, 'a share made with { note: 0 } has none');
+    });
+
     await t.close();
     done();
 })().catch((err) => { console.error(err); process.exit(1); });

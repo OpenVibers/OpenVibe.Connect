@@ -102,9 +102,14 @@ function closesField(current, { keep = null } = {}) {
     return `<label class="cn-field cn-field-closes"><span>Closes by itself</span><select name="expires_in">${opts.map(([v, t]) => `<option value="${esc(v)}"${String(current) === v ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select><small>The address answers "ended" after that, and the computer is disconnected.</small></label>`;
 }
 
-/** What the share is for, in the owner's words: shown in their list, on its page and to the people let in. */
-function purposeField(value) {
-    return `<label class="cn-field"><span>What it's for <small>(optional)</small></span><input name="note" maxlength="200" value="${esc(value || '')}" placeholder="My agent portal, for Sam to try"><small>You and the people you let in see this. Nobody else does.</small></label>`;
+/**
+ * What the share is for, in the owner's words: shown in their list, on its page and to the people let in. `ownerOnly`:
+ * a note saved before the people let in could read it, which stays the owner's until they save this form.
+ */
+function purposeField(value, { ownerOnly = false } = {}) {
+    const help = ownerOnly ? 'Only you see this for now: it was saved before the people you let in could read it. Save this form and they see it too.'
+        : 'You and the people you let in see this. Nobody else does.';
+    return `<label class="cn-field"><span>What it's for <small>(optional)</small></span><input name="note" maxlength="200" value="${esc(value || '')}" placeholder="My agent portal, for Sam to try"><small>${esc(help)}</small></label>`;
 }
 
 function createForm({ values = {}, error = null, username = '', staff = false, domain = 'openvibe.link' } = {}) {
@@ -389,7 +394,7 @@ ${modeChoices(share.mode, staff)}
 </fieldset>
 <label class="cn-field"><span>People (for "the people you name")</span><input name="named" maxlength="2000" value="${esc(share.named_requires_review ? '' : share.named.join(', '))}" placeholder="sam, riley" autocapitalize="none" autocomplete="off" spellcheck="false"><small>OpenVibe usernames, separated by commas</small></label>
 ${share.named_requires_review ? '<label><input type="checkbox" name="confirm_named" value="1"> I checked that these are the accounts I want to share with.</label><p>Only you can open this link until you enter and confirm the recipients again.</p>' : ''}
-${purposeField(draft.note !== undefined ? draft.note : share.note)}
+${purposeField(draft.note !== undefined ? draft.note : share.note, { ownerOnly: Boolean(share.note) && !share.note_shown })}
 <label class="cn-field cn-field-port"><span>Port on your computer</span><input name="port" inputmode="numeric" pattern="[0-9]{1,5}" maxlength="5" value="${esc(share.local_port)}"></label>
 ${closesField('keep', { keep: share.expires_at ? `As it is: ${until(share.expires_at, now)}` : 'As it is: only when you close it' })}
 <label class="cn-field"><span>While your computer is off <small>(optional)</small></span><input name="offline_site" type="url" maxlength="300" value="${esc(share.offline_site || '')}" placeholder="https://yourname.openvibe.website" autocapitalize="none" autocomplete="off" spellcheck="false"><small>Send visitors to one of your OpenVibe.Space sites instead of the waiting page. The site's address alone keeps the page they asked for; with a path, everyone goes to that page.</small></label>

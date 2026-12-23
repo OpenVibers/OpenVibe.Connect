@@ -53,7 +53,8 @@ const SITE_LABEL_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,62}$/;
 // What a share is for, in the owner's words (the Link family 12-05: an address alone said nothing): one line of at most
 // 200 characters, its spaces and line breaks folded; empty clears it. The owner and the people let in see it, nobody else.
 function purpose(value) {
-    const text = String(value == null ? '' : value).replace(/\s+/g, ' ').trim().slice(0, 200).trim();
+    if (!value) return null; // null, '', false, 0: no note, as an API client could always clear it
+    const text = String(value).replace(/\s+/g, ' ').trim().slice(0, 200).trim();
     return text || null;
 }
 
@@ -175,6 +176,9 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
             // Served by one of the owner's computers, as OpenVibe Link (CON-4): its Network node principal and name.
             node: row.node_id ? { id: row.node_id, name: row.node_name || 'A computer' } : null,
             note: row.note || null,
+            // The people let in read it (the waiting page) only once it was saved where that is said: a note saved
+            // before it was shown to anyone but its owner stays the owner's (migrations/0023_share_note_shown.sql).
+            note_shown: Boolean(row.note && row.note_shown),
             created_at: iso(row.created_at),
             updated_at: iso(row.updated_at),
             revoked_at: iso(row.revoked_at),
@@ -249,9 +253,9 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         const id = s.newId('shr');
         try {
             await db.exec(
-                `INSERT INTO shares (id, owner_subject, owner_username, label, host, local_port, mode, named, key_prefix, key_hash, note, expires_at, named_subjects)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, CASE WHEN $12::int IS NULL THEN NULL ELSE now() + make_interval(secs => $12::int) END, $13::jsonb)`,
-                [id, owner.subject, String(owner.username).slice(0, 64), label, host, port, mode, JSON.stringify(named), key.slice(0, 10), sha256(key), note, ttl, JSON.stringify(bound)],
+                `INSERT INTO shares (id, owner_subject, owner_username, label, host, local_port, mode, named, key_prefix, key_hash, note, expires_at, named_subjects, note_shown)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, CASE WHEN $12::int IS NULL THEN NULL ELSE now() + make_interval(secs => $12::int) END, $13::jsonb, $14)`,
+                [id, owner.subject, String(owner.username).slice(0, 64), label, host, port, mode, JSON.stringify(named), key.slice(0, 10), sha256(key), note, ttl, JSON.stringify(bound), note !== null],
             );
         } catch (err) {
             if (err && err.code === '23505') throw new ShareError(409, 'share.taken', 'That address is taken. Pick another name.');
@@ -291,7 +295,7 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         const keepExpiry = input.expires_in === undefined || input.expires_in === 'keep';
         const ttl = keepExpiry ? null : expiresIn(input.expires_in);
         const changed = await db.exec(
-            `UPDATE shares SET mode = $2, named = $3::jsonb, local_port = CASE WHEN $14::boolean THEN local_port ELSE $4::int END, note = CASE WHEN $13::boolean THEN note ELSE $5 END, updated_at = now(),
+            `UPDATE shares SET mode = $2, named = $3::jsonb, local_port = CASE WHEN $14::boolean THEN local_port ELSE $4::int END, note = CASE WHEN $13::boolean THEN note ELSE $5 END, note_shown = CASE WHEN $13::boolean THEN note_shown ELSE true END, updated_at = now(),
                     policy_version = policy_version + $6,
                     expires_at = CASE WHEN $7::boolean THEN expires_at WHEN $8::int IS NULL THEN NULL ELSE now() + make_interval(secs => $8::int) END,
                     offline_site = CASE WHEN $9::boolean THEN offline_site ELSE $10 END, named_subjects = $11::jsonb
