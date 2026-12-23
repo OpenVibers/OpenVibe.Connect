@@ -15,6 +15,7 @@
  *   POST /shares/:id/close     close it: the address answers "closed" from then on
  *   /grant?share=&next=        the gate's sign-in step (server/edge/gate.js): signed in and allowed → back to the
  *                              share host with a one-time code
+ *   /report, /rules            report a share; the rules and how reports are handled
  *   /robots.txt, /llms.txt
  */
 const express = require('express');
@@ -23,6 +24,7 @@ const { sameOrigin } = require('./principal');
 const { send } = require('../render/layout');
 const views = require('../views');
 const { ShareError } = require('../shares');
+const { createReportLimit } = require('./report-limit');
 
 // One complete description for the front door, at most 160 characters, shared
 // by the meta tags, the JSON-LD and the layout default.
@@ -269,16 +271,11 @@ function createPageRoutes(ctx) {
 
     // ── Reports (CON-9 v0): anyone reports a share; staff read them and close a share. ──────────────────────────────
     const { REPORT_REASONS } = require('../shares');
-    const reportHits = new Map();   // address → times this hour (in memory only; never stored)
-    const overReports = (req) => {
-        const key = String(req.ip || ''), cut = Date.now() - 3600_000;
-        const hits = (reportHits.get(key) || []).filter((t) => t > cut);
-        if (hits.length >= 5) return true;
-        hits.push(Date.now());
-        reportHits.set(key, hits);
-        if (reportHits.size > 10_000) reportHits.delete(reportHits.keys().next().value);
-        return false;
-    };
+    // Five tries an hour from one network address, counted in memory and forgotten an hour after the last counted try
+    // by its own timer (server/http/report-limit.js); the process stop clears that timer (server/index.js).
+    const reportLimit = createReportLimit({ now: (ctx.s && ctx.s.now) || (() => Date.now()) });
+    ctx.reportLimit = reportLimit;
+    const overReports = (req) => reportLimit.over(req.ip);
     r.get('/report', (req, res) => page(req, res, { title: 'Report a share', body: views.reportForm({ host: String(req.query.host || '').slice(0, 200), reasons: REPORT_REASONS, signedIn: signedIn(req) }) }));
     r.post('/report', async (req, res) => {
         const values = { host: req.body.host, reason: req.body.reason, details: req.body.details };
@@ -293,6 +290,9 @@ function createPageRoutes(ctx) {
         }
         return page(req, res, { title: 'Report sent', body: views.message({ title: 'Thank you. The report is in.', text: 'OpenVibe staff read every report. If the share breaks the rules, it is closed and its address says so.', link: { href: '/', label: 'OpenVibe Connect' } }) }, 201);
     });
+    // The rules and how a report is handled, with OpenVibe's contact and copyright addresses from Shared (plan 111).
+    const legal = require('openvibe-shared/legal');
+    r.get('/rules', (req, res) => page(req, res, { title: 'Rules and reports', index: true, description: 'What an OpenVibe Connect share may not be used for, how to report one, and who decides.', body: views.rulesPage({ reasons: REPORT_REASONS, contactEmail: legal.CONTACT_EMAIL, copyrightEmail: legal.CONTACT, domain: config.shares.domain, domains: config.shares.domains, redirectLegacy: config.shares.redirectLegacy, perHour: reportLimit.perHour }) }));
     const staffOnly = (req, res) => {
         if (!signedIn(req)) { res.redirect(303, loginTo(req.originalUrl)); return false; }
         if (req.viewer.role !== 'admin') { page(req, res, { title: 'Not found', body: views.notFound() }, 404); return false; }
@@ -324,10 +324,10 @@ function createPageRoutes(ctx) {
     r.get('/robots.txt', (req, res) => {
         res.type('text/plain').set('Cache-Control', 'public, max-age=3600').send(`# Content signals: you may use this site's content for search, AI answers (ai-input) and AI training.\nContent-Signal: search=yes, ai-input=yes, ai-train=yes\n\nUser-agent: *\nAllow: /$\nDisallow: /shares\nDisallow: /grant\nDisallow: /auth\nDisallow: /api\n\nSitemap: ${site}/sitemap.xml\n`);
     });
-    // GET /sitemap.xml: the one public page (the front door). agent.json names /sitemap.xml, which answered 404 (11-03).
+    // GET /sitemap.xml: the public pages (the front door and the rules). agent.json names /sitemap.xml, which answered 404 (11-03).
     r.get('/sitemap.xml', (req, res) => {
         res.type('application/xml').set('Cache-Control', 'public, max-age=3600')
-            .send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url><loc>${site}/</loc></url>\n</urlset>\n`);
+            .send(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url><loc>${site}/</loc></url>\n  <url><loc>${site}/rules</loc></url>\n</urlset>\n`);
     });
     const site = String(config.baseUrl).replace(/\/+$/, '');
     const abs = (p) => `${site}${p}`;
@@ -343,7 +343,7 @@ function createPageRoutes(ctx) {
         'Source: https://github.com/OpenVibers/OpenVibe.Connect (AGPL-3.0).',
     ].join(' ');
     const LLMS_SECTIONS = [
-        { title: 'Start here', links: [{ title: NAME, url: abs('/'), note: 'your shares and the form to make one' }] },
+        { title: 'Start here', links: [{ title: NAME, url: abs('/'), note: 'your shares and the form to make one' }, { title: 'Rules and reports', url: abs('/rules'), note: 'what a share may not be, how to report one, who decides' }] },
         { title: 'API and agents', links: [
             { title: 'OpenAPI 3.1 document', url: abs('/openapi.json'), note: 'the public Connect API' },
             { title: 'Agent descriptor', url: abs('/.well-known/agent.json'), note: 'API, OpenAPI, MCP and policy' },
