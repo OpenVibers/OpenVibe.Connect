@@ -416,6 +416,9 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         const admitted = await admit(req, res, share, url);
         if (!admitted) return;
         const { who, tunnel } = admitted;
+        // A change told in the turns since admit's check (its await) found nothing open to end: check again here, in
+        // the same turn as hold() below, so it cannot fall between the check and what is counted as open.
+        if (!current(share, who)) return sendProblem(req, res, 403, 'access_changed', 'You can no longer open this', `The owner changed who can open ${share.host}.`);
         visit(share, who);
         const rec = inspector.begin(share.id, { method: req.method, path: url, who });
         res.on('finish', () => inspector.end(rec, { status: res.statusCode }));
@@ -526,6 +529,8 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         const admitted = await admit(req, fake, share, String(req.url || '/'));
         if (!admitted) return;
         const { who, tunnel } = admitted;
+        // As in handle(): checked again in the same turn as hold(), after admit's await.
+        if (!current(share, who)) { sendProblem(req, fake, 403, 'access_changed', 'You can no longer open this', `The owner changed who can open ${share.host}.`); return; }
         visit(share, who);
         const rec = inspector.begin(share.id, { method: req.method, path: String(req.url || '/'), who, ws: true });
         socket.on('close', () => inspector.end(rec));

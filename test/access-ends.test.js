@@ -165,6 +165,60 @@ function startLiveApp() {
         assert.strictEqual((await t.share(host, '/', { cookie: bobCookie, headers: { accept: 'application/json' } })).status, 401, 'still out');
     });
 
+    /**
+     * bob opens something on the share as it was read before a change, and the change reaches the edge in the very next
+     * turn after the late check let him in (right after the edge picks the tunnel), before what he opened is counted.
+     * open(cookie) → its first answer.
+     */
+    async function changeRightAfterCheck(open) {
+        assert.strictEqual((await named(['bob', 'cara'])).status, 200);
+        const before = await t.ctx.shares.get(made.share.id);
+        const cookie = (await t.enter(bob, before)).cookie;
+        const tell = t.ctx.proxy.policyChanged;
+        let newer = null;
+        t.ctx.proxy.policyChanged = (s) => { newer = s; return 0; };
+        try { assert.strictEqual((await named(['cara'])).status, 200); } finally { t.ctx.proxy.policyChanged = tell; }
+        assert.ok(newer && newer.policy_version === before.policy_version + 1, 'the change was saved and is not told yet');
+        const byHost = t.ctx.shares.byHost;
+        const pick = t.ctx.tunnels.get;
+        let told = false;
+        t.ctx.proxy.forget(host);
+        t.ctx.shares.byHost = async () => before;
+        t.ctx.tunnels.get = (id) => {
+            const tunnel = pick.call(t.ctx.tunnels, id);
+            if (id === made.share.id && !told) { told = true; queueMicrotask(() => tell(newer)); }
+            return tunnel;
+        };
+        try {
+            return await open(cookie);
+        } finally {
+            t.ctx.shares.byHost = byHost;
+            t.ctx.tunnels.get = pick;
+            t.ctx.proxy.forget(host);
+            assert.ok(told, 'the change was told in the turn after the check');
+        }
+    }
+    /** The first answer to an event stream request: { status, res } (the caller ends it). */
+    function answer(cookie) {
+        return new Promise((resolve, reject) => {
+            const req = http.request({ host: '127.0.0.1', port: t.port, path: '/live', headers: { host, cookie, accept: 'text/event-stream' } }, (res) => resolve({ status: res.statusCode, res }));
+            req.on('error', reject);
+            req.end();
+        });
+    }
+
+    await check('a change told in the turn after the late check still keeps bob\'s new stream from opening', async () => {
+        const got = await changeRightAfterCheck(answer);
+        got.res.destroy();
+        assert.strictEqual(got.status, 403, `the stream was refused, not opened (answered ${got.status})`);
+    });
+
+    await check('a change told in the turn after the late check still keeps bob\'s new socket from opening', async () => {
+        const late = await changeRightAfterCheck(socket);
+        assert.doesNotMatch(late.head, /^HTTP\/1\.1 101/, `the socket was refused, not opened: ${JSON.stringify(late.raw().slice(0, 80))}`);
+        assert.match(late.head, /^HTTP\/1\.1 403/);
+    });
+
     await check('closing the share ends every open stream and socket at once', async () => {
         caraCookie = (await t.enter(cara, made.share)).cookie;
         const alexCookie = (await t.enter(alex, made.share)).cookie;
