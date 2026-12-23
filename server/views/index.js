@@ -502,13 +502,21 @@ function rulesPage({ reasons = {}, contactEmail, copyrightEmail, domain, domains
  * The staff queue (CON-9 v0): open reports, newest first; close the share or dismiss the report. Below it the last
  * decisions, each with Reopen (plan 111), so an appeal is a click and not a database edit.
  */
-function reportsAdmin({ reports = [], decided = [], reasons = {}, notice = null, now = Date.now() } = {}) {
+function reportsAdmin({ reports = [], decided = [], history = {}, reasons = {}, notice = null, now = Date.now() } = {}) {
     const when = (d) => esc(ago(d instanceof Date ? d.toISOString() : d, now));
+    // Who decided each report, when, and each reopen (plan 111), oldest first; the last ten when there are more.
+    const DID = { closed_share: 'Share closed', dismissed: 'Dismissed', reopened: 'Reopened' };
+    const story = (id) => {
+        const all = history[id] || [];
+        if (!all.length) return '';
+        const shown = all.slice(-10);
+        return `<ol class="cn-report-story" aria-label="What was decided">${all.length > shown.length ? `<li>${esc(all.length - shown.length)} earlier</li>` : ''}${shown.map((d) => `<li><b>${esc(DID[d.action] || d.action)}</b> by ${d.decided_name ? `@${esc(d.decided_name)}` : 'staff'} · ${when(d.decided_at)}</li>`).join('')}</ol>`;
+    };
     const past = decided.map((r) => `<li class="cn-report"><div class="cn-report-head"><b>${esc(r.host)}</b><span>@${esc(r.owner_username)}</span></div>
-<p><b>${r.status === 'closed_share' ? 'Share closed' : 'Dismissed'}</b> · ${esc(reasons[r.reason] || r.reason)} · ${when(r.handled_at)}</p>
+<p><b>${r.status === 'closed_share' ? 'Share closed' : 'Dismissed'}</b> · ${esc(reasons[r.reason] || r.reason)} · ${when(r.handled_at)}</p>${story(r.id)}
 <div class="cn-report-acts"><form method="post" action="/admin/reports/${esc(r.id)}/reopen"><button class="cn-btn cn-btn-quiet" type="submit">Reopen</button></form></div></li>`).join('');
     const rows = reports.map((r) => `<li class="cn-report"><div class="cn-report-head"><a href="https://${esc(r.host)}" rel="noopener noreferrer nofollow" target="_blank"><b>${esc(r.host)}</b></a><span>@${esc(r.owner_username)} · ${esc(r.mode)} · ${r.share_status === 'active' ? 'open' : 'closed'}${r.open_for_share > 1 ? ` · ${esc(r.open_for_share)} reports` : ''}</span></div>
-<p><b>${esc(reasons[r.reason] || r.reason)}</b> · ${esc(ago(r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at, now))}${r.signed_in ? ' · signed in' : ''}</p>${r.details ? `<blockquote>${esc(r.details)}</blockquote>` : ''}
+<p><b>${esc(reasons[r.reason] || r.reason)}</b> · ${esc(ago(r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at, now))}${r.signed_in ? ' · signed in' : ''}</p>${r.details ? `<blockquote>${esc(r.details)}</blockquote>` : ''}${story(r.id)}
 <div class="cn-report-acts">${r.share_status === 'active' ? `<form method="post" action="/admin/reports/${esc(r.id)}/close"><button class="cn-btn cn-btn-bad" type="submit">${kit.icon('close')} Close the share</button></form>` : `<form method="post" action="/admin/reports/${esc(r.id)}/close"><button class="cn-btn cn-btn-bad" type="submit">Keep it closed</button></form>`}<form method="post" action="/admin/reports/${esc(r.id)}/dismiss"><button class="cn-btn cn-btn-quiet" type="submit">Dismiss</button></form></div></li>`).join('');
     return `<div class="cn-wrap cn-page"><header class="cn-head"><h1>Reports</h1><p>Open reports about shares, newest first. Closing a share settles every open report on it; its address then says it was closed after a report.</p></header>
 ${notice ? `<p class="cn-notice" role="status">${esc(notice)}</p>` : ''}

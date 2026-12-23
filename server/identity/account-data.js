@@ -18,6 +18,10 @@ const TABLES = [
     // the account is taken off it.
     { table: 'share_reports', subject: 'reporter_subject', value: (usr) => usr, file: 'reports.json', erase: { anonymize: {} },
         columns: ['id', 'host', 'reason', 'details', 'status', 'created_at'] },
+    // Decisions a member of staff made on reports (plan 111): exported; on erasure the decision stays in the report's
+    // history (a share may be closed on it) and their account and username are taken off it.
+    { table: 'share_report_decisions', subject: 'decided_by', value: (usr) => usr, file: 'report-decisions.json', erase: { anonymize: { decided_name: null } },
+        columns: ['report_id', 'action', 'decided_at'], order: 'decided_at' },
     // The delivery log of a person's webhook addresses (CON-15): method, path and the app's answer, never a body.
     { table: 'hook_deliveries', subject: 'owner_subject', value: (usr) => usr, file: 'webhook-deliveries.json', erase: 'delete',
         columns: ['id', 'share_id', 'hook_id', 'request_id', 'event_id', 'method', 'path', 'status', 'error', 'received_at', 'delivered_at', 'created_at'] },

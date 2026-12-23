@@ -198,6 +198,79 @@ const SAME = { origin: 'https://connect.openvibe.website' };
             }
         });
 
+        await check('each decision is kept: who decided, when, and each reopen; a reopen no longer wipes out who decided before', async () => {
+            const lee = t.network.addUser('lee_rpt', { role: 'admin' });
+            const post = (id, action, as = staff) => t.get(`/admin/reports/${id}/${action}`, { ...SAME, as, form: {}, method: 'POST' });
+            const pub = await t.makeShare(sam, { label: 'pub', port: app.port });
+            const one = (await t.ctx.shares.report({ host: pub.share.host, reason: 'phishing' })).id;
+            const two = (await t.ctx.shares.report({ host: pub.share.host, reason: 'abuse' })).id;
+            const story = async (id) => (await t.ctx.s.db.many('SELECT action, decided_by, decided_name, decided_at FROM share_report_decisions WHERE report_id = $1 ORDER BY decided_at, id', [id]));
+            const said = async (id) => (await story(id)).map((d) => `${d.action}:${d.decided_name}`);
+            assert.deepStrictEqual(await said(one), [], 'nothing decided yet');
+
+            assert.equal((await post(one, 'dismiss')).status, 303);
+            assert.equal((await post(one, 'reopen', lee)).status, 303);
+            assert.equal((await post(one, 'close')).status, 303);
+            assert.equal((await post(two, 'reopen', lee)).status, 303);
+            assert.deepStrictEqual(await said(one), ['dismissed:staff_rpt', 'reopened:lee_rpt', 'closed_share:staff_rpt', 'reopened:lee_rpt']);
+            assert.deepStrictEqual(await said(two), ['closed_share:staff_rpt', 'reopened:lee_rpt'], 'a close and its reopen reach every report it settled');
+            const rows = await story(one);
+            assert.deepStrictEqual(rows.map((d) => d.decided_by), [staff.subject, lee.subject, staff.subject, lee.subject]);
+            assert.ok(rows.every((d) => d.decided_at instanceof Date || !Number.isNaN(Date.parse(d.decided_at))), 'each has its time');
+            const open = await t.ctx.s.db.one('SELECT status, handled_by, handled_at FROM share_reports WHERE id = $1', [one]);
+            assert.deepStrictEqual([open.status, open.handled_by, open.handled_at], ['open', null, null], 'the decision in force is emptied; the history keeps it');
+
+            const queue = (await t.get('/admin/reports', { as: staff })).text;
+            const item = queue.slice(queue.indexOf(`action="/admin/reports/${one}/dismiss"`) - 3000, queue.indexOf(`action="/admin/reports/${one}/dismiss"`));
+            assert.match(item, /<b>Dismissed<\/b> by @staff_rpt · [^<]+<\/li><li><b>Reopened<\/b> by @lee_rpt/, 'a reopened report shows who decided it before');
+            assert.match(item, /<b>Share closed<\/b> by @staff_rpt/);
+
+            // The same click twice, or two members of staff at once: one decision, one row.
+            const both = await Promise.all([post(one, 'dismiss'), post(one, 'dismiss', lee)]);
+            assert.deepStrictEqual(both.map((x) => x.status), [303, 303]);
+            assert.equal((await said(one)).filter((x) => x.startsWith('dismissed')).length, 2, 'the first dismissal and one more');
+            const again = await Promise.all([post(one, 'reopen'), post(one, 'reopen', lee)]);
+            assert.deepStrictEqual(again.map((x) => x.status).sort(), [303, 409]);
+            assert.equal((await said(one)).filter((x) => x.startsWith('reopened')).length, 3);
+            // A refused try leaves no row.
+            const before = (await story(one)).length;
+            assert.equal((await post(one, 'reopen', rita)).status, 404);
+            assert.equal((await t.get(`/admin/reports/${one}/dismiss`, { origin: 'https://evil.example', as: staff, form: {}, method: 'POST' })).status, 403);
+            assert.equal((await story(one)).length, before);
+        });
+
+        await check('reports decided before the history existed start it with their decision in force', async () => {
+            const db = t.ctx.s.db;
+            const inn = await t.makeShare(sam, { label: 'inn', port: app.port });
+            const { id } = await t.ctx.shares.report({ host: inn.share.host, reason: 'other' });
+            // As the release before this one left it: decided, with no history row.
+            await db.exec("UPDATE share_reports SET status = 'dismissed', handled_by = $2, handled_at = now() - interval '3 days' WHERE id = $1", [id, staff.subject]);
+            const sql = require('fs').readFileSync(require('path').join(__dirname, '..', 'migrations', '0023_report_decisions.sql'), 'utf8');
+            await db.exec(sql);
+            await db.exec(sql);
+            const rows = await db.many('SELECT action, decided_by, decided_name, decided_at FROM share_report_decisions WHERE report_id = $1', [id]);
+            assert.deepStrictEqual(rows.map((d) => [d.action, d.decided_by, d.decided_name]), [['dismissed', staff.subject, null]], 'one row, once');
+            assert.ok(Date.now() - new Date(rows[0].decided_at).getTime() > 2 * 86400000, 'at the time it was decided');
+            const html = (await t.get('/admin/reports', { as: staff })).text;
+            assert.match(html, /<b>Dismissed<\/b> by staff · 3 days ago/);
+        });
+
+        await check('a member of staff\'s account goes with them; their decisions stay in the history', async () => {
+            const ad = require('../server/identity/account-data').create({ db: t.ctx.s.db, log: { log() {}, warn() {}, error() {} } });
+            const kim = t.network.addUser('kim_rpt', { role: 'admin' });
+            const den = await t.makeShare(rita, { label: 'den', port: app.port });
+            const { id } = await t.ctx.shares.report({ host: den.share.host, reason: 'other' });
+            assert.equal((await t.get(`/admin/reports/${id}/dismiss`, { ...SAME, as: kim, form: {}, method: 'POST' })).status, 303);
+            const part = await ad.exportPart(kim.subject);
+            const file = part.files.find((f) => f.name === 'report-decisions.json');
+            assert.ok(file, JSON.stringify(part.files.map((f) => f.name)));
+            assert.deepStrictEqual(file.content.map((d) => [d.report_id, d.action]), [[id, 'dismissed']]);
+            assert.ok(!JSON.stringify(file.content).includes(kim.subject));
+            await ad.erase([kim.subject]);
+            const rows = await t.ctx.s.db.many('SELECT action, decided_by, decided_name FROM share_report_decisions WHERE report_id = $1', [id]);
+            assert.deepStrictEqual(rows.map((d) => [d.action, d.decided_by, d.decided_name]), [['dismissed', null, null]]);
+        });
+
         await check('the account goes with the reporter; the report stays', async () => {
             const { TABLES } = require('../server/identity/account-data');
             const map = TABLES.find((x) => x.table === 'share_reports');

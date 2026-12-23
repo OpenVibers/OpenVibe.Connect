@@ -300,7 +300,10 @@ function createPageRoutes(ctx) {
         if (!staffOnly(req, res)) return undefined;
         res.set('Cache-Control', 'private, no-store');
         const notice = { close: 'The share is closed.', dismiss: 'Dismissed.', reopen: 'Reopened. It is back in the list.' }[req.query.done] || null;
-        return page(req, res, { title: 'Reports', body: views.reportsAdmin({ reports: await shares.openReports(), decided: await shares.decidedReports(), reasons: REPORT_REASONS, notice }) });
+        const [reports, decided] = [await shares.openReports(), await shares.decidedReports()];
+        // Each report's decisions so far (plan 111): a reopened one shows who decided it before, and when.
+        const history = await shares.reportHistory([...reports, ...decided].map((x) => x.id));
+        return page(req, res, { title: 'Reports', body: views.reportsAdmin({ reports, decided, history, reasons: REPORT_REASONS, notice }) });
     });
     r.post('/admin/reports/:id/:action', async (req, res) => {
         if (!staffOnly(req, res)) return undefined;
