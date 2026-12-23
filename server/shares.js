@@ -446,12 +446,19 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
     /** The open reports, newest first, with their share's owner and state (staff only; the route checks). */
     async function openReports() {
         return db.many(`SELECT r.id, r.share_id, r.host, r.reason, r.details, r.created_at, r.reporter_subject IS NOT NULL AS signed_in,
-                               s.owner_username, s.status AS share_status, s.mode,
+                               s.owner_username, s.status AS share_status, s.mode, s.closed_reason,
                                (SELECT count(*)::int FROM share_reports x WHERE x.share_id = r.share_id AND x.status = 'open') AS open_for_share
                           FROM share_reports r JOIN shares s ON s.id = r.share_id
                          WHERE r.status = 'open' ORDER BY r.created_at DESC LIMIT 200`);
     }
-    /** Staff act on a report: 'close' closes its share (and settles every open report on it); 'dismiss' settles one. */
+    /** The last 50 decisions, latest first, so staff can reopen one when someone writes in (staff only; the route checks). */
+    async function decidedReports() {
+        return db.many(`SELECT r.id, r.host, r.reason, r.status, r.handled_at, s.owner_username, s.status AS share_status
+                          FROM share_reports r JOIN shares s ON s.id = r.share_id
+                         WHERE r.status <> 'open' AND r.handled_at IS NOT NULL ORDER BY r.handled_at DESC LIMIT 50`);
+    }
+    /** Staff act on a report: 'close' closes its share (and settles every open report on it); 'dismiss' settles one;
+     *  'reopen' puts a decided one back in the queue. */
     async function handleReport(staff, id, action) {
         if (!isStaff(staff)) throw new ShareError(403, 'report.staff_only', 'Only OpenVibe staff handle reports.');
         const r = await db.maybe('SELECT * FROM share_reports WHERE id = $1', [String(id || '')]);
@@ -465,9 +472,23 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         }
         if (action === 'dismiss') {
             await db.exec(`UPDATE share_reports SET status = 'dismissed', handled_by = $2, handled_at = now() WHERE id = $1 AND status = 'open'`, [r.id, staff.subject]);
+            // A close that was reopened and then dismissed is overturned: once no report on the share is open or
+            // upheld, its address stops saying it was closed after a report. The share stays closed; its owner opens it.
+            await db.exec(`UPDATE shares SET closed_reason = NULL, updated_at = now() WHERE id = $1 AND closed_reason = 'report'
+                              AND NOT EXISTS (SELECT 1 FROM share_reports WHERE share_id = $1 AND status IN ('open', 'closed_share'))`, [r.share_id]);
             return { action, share: await get(r.share_id) };
         }
-        throw new ShareError(422, 'report.invalid_action', 'Close the share or dismiss the report.');
+        if (action === 'reopen') {
+            // Someone writes in about a decision: it goes back in the queue. A close reopens every report it settled
+            // (they were decided together); the share itself stays closed until staff dismiss them all.
+            if (r.status === 'open') throw new ShareError(409, 'report.open', 'That report is open already.');
+            const n = r.status === 'closed_share'
+                ? await db.exec(`UPDATE share_reports SET status = 'open', handled_by = NULL, handled_at = NULL WHERE share_id = $1 AND status = 'closed_share'`, [r.share_id])
+                : await db.exec(`UPDATE share_reports SET status = 'open', handled_by = NULL, handled_at = NULL WHERE id = $1 AND status = 'dismissed'`, [r.id]);
+            if (!n) throw new ShareError(409, 'report.changed', 'That report changed. Look at the list again.');
+            return { action, share: await get(r.share_id) };
+        }
+        throw new ShareError(422, 'report.invalid_action', 'Close the share, dismiss the report or reopen a decision.');
     }
 
     // ── "Tell me when it's back" (CON-17) ───────────────────────────────────────────────────────────────────────
@@ -551,7 +572,7 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         return false;
     }
 
-    return { create, createEgress, createPreview, createParty, partyMembers, closeParty, list, get, byHost, byKey, byNode, bindNode, setPolicy, rotateKey, revoke, expireDue, nextDeadlineIn, report, openReports, handleReport, addWaiter, takeWaiters, touchConnected, flushCounters, visits, allows, view, domain };
+    return { create, createEgress, createPreview, createParty, partyMembers, closeParty, list, get, byHost, byKey, byNode, bindNode, setPolicy, rotateKey, revoke, expireDue, nextDeadlineIn, report, openReports, decidedReports, handleReport, addWaiter, takeWaiters, touchConnected, flushCounters, visits, allows, view, domain };
 }
 
 function iso(v) {

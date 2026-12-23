@@ -493,19 +493,29 @@ function rulesPage({ reasons = {}, contactEmail, copyrightEmail, domain, domains
 <ul><li>A person on OpenVibe staff reads every report and either closes the share or dismisses the report.</li>
 <li>A closed share stops at once. Its address says it was closed after a report.</li>
 <li>A little after a share's computer connects, Connect reads the share's front page once, unless it already tried for that share in the past day. It does not read on a schedule: while the computer stays connected the page is not read again, and a read that fails (the computer left, or the app did not answer) is not tried again until a later connection. When it last tried each share is kept in memory only, so after Connect restarts, or when it is tracking a very long list of shares, a share can be read again sooner. If the page looks like a trap for passwords, cards or wallet phrases, it files a report. It never closes a share by itself.</li>
-<li>Think we got it wrong? Write to ${mail(contactEmail)} and a person will look again.</li></ul></section>
+<li>Think we got it wrong? Write to ${mail(contactEmail)} with the share's address. Staff reopen the decision and a person looks again.</li></ul></section>
 <section aria-labelledby="cn-rules-public"><h2 id="cn-rules-public">Public shares</h2>
 <p>There are none yet. Every visitor signs in with OpenVibe first. Public shares stay off until the owner's launch steps are done, including the Public Suffix List entry for ${esc(domain)}.</p></section></div>`;
 }
 
-/** The staff queue (CON-9 v0): open reports, newest first; close the share or dismiss the report. */
-function reportsAdmin({ reports = [], reasons = {}, notice = null, now = Date.now() } = {}) {
+/**
+ * The staff queue (CON-9 v0): open reports, newest first; close the share or dismiss the report. Below it the last
+ * decisions, each with Reopen (plan 111), so an appeal is a click and not a database edit.
+ */
+function reportsAdmin({ reports = [], decided = [], reasons = {}, notice = null, now = Date.now() } = {}) {
+    const when = (d) => esc(ago(d instanceof Date ? d.toISOString() : d, now));
+    const past = decided.map((r) => `<li class="cn-report"><div class="cn-report-head"><b>${esc(r.host)}</b><span>@${esc(r.owner_username)}</span></div>
+<p><b>${r.status === 'closed_share' ? 'Share closed' : 'Dismissed'}</b> · ${esc(reasons[r.reason] || r.reason)} · ${when(r.handled_at)}</p>
+<div class="cn-report-acts"><form method="post" action="/admin/reports/${esc(r.id)}/reopen"><button class="cn-btn cn-btn-quiet" type="submit">Reopen</button></form></div></li>`).join('');
     const rows = reports.map((r) => `<li class="cn-report"><div class="cn-report-head"><a href="https://${esc(r.host)}" rel="noopener noreferrer nofollow" target="_blank"><b>${esc(r.host)}</b></a><span>@${esc(r.owner_username)} · ${esc(r.mode)} · ${r.share_status === 'active' ? 'open' : 'closed'}${r.open_for_share > 1 ? ` · ${esc(r.open_for_share)} reports` : ''}</span></div>
 <p><b>${esc(reasons[r.reason] || r.reason)}</b> · ${esc(ago(r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at, now))}${r.signed_in ? ' · signed in' : ''}</p>${r.details ? `<blockquote>${esc(r.details)}</blockquote>` : ''}
-<div class="cn-report-acts">${r.share_status === 'active' ? `<form method="post" action="/admin/reports/${esc(r.id)}/close"><button class="cn-btn cn-btn-bad" type="submit">${kit.icon('close')} Close the share</button></form>` : ''}<form method="post" action="/admin/reports/${esc(r.id)}/dismiss"><button class="cn-btn cn-btn-quiet" type="submit">Dismiss</button></form></div></li>`).join('');
+<div class="cn-report-acts">${r.share_status === 'active' ? `<form method="post" action="/admin/reports/${esc(r.id)}/close"><button class="cn-btn cn-btn-bad" type="submit">${kit.icon('close')} Close the share</button></form>` : r.closed_reason === 'report' ? `<form method="post" action="/admin/reports/${esc(r.id)}/close"><button class="cn-btn cn-btn-bad" type="submit">Keep it closed</button></form>` : ''}<form method="post" action="/admin/reports/${esc(r.id)}/dismiss"><button class="cn-btn cn-btn-quiet" type="submit">Dismiss</button></form></div></li>`).join('');
     return `<div class="cn-wrap cn-page"><header class="cn-head"><h1>Reports</h1><p>Open reports about shares, newest first. Closing a share settles every open report on it; its address then says it was closed after a report.</p></header>
 ${notice ? `<p class="cn-notice" role="status">${esc(notice)}</p>` : ''}
-${reports.length ? `<ol class="cn-reports">${rows}</ol>` : '<p class="cn-empty">No open reports.</p>'}</div>`;
+${reports.length ? `<ol class="cn-reports">${rows}</ol>` : '<p class="cn-empty">No open reports.</p>'}
+<section class="cn-decided" aria-labelledby="cn-decided-h"><h2 id="cn-decided-h">Decided lately</h2>
+<p>Someone wrote in about a decision? Reopen it to look again. A closed share stays closed and its address keeps saying why until you dismiss every report on it; then its owner can open it again.</p>
+${decided.length ? `<ol class="cn-reports">${past}</ol>` : '<p class="cn-empty">Nothing decided yet.</p>'}</section></div>`;
 }
 
 function message({ title, text, link = null }) {
