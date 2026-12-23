@@ -122,7 +122,7 @@ const { check, done } = require('./helpers/check');
         assert.match((await t.get('/robots.txt')).text, /\nSitemap: https?:\/\/[^\n]+\/sitemap\.xml\n/, 'robots names the sitemap');
         const map = await t.get('/sitemap.xml');
         assert.strictEqual(map.status, 200, 'the sitemap agent.json names answers');
-        assert.match(map.text, /<urlset xmlns="http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9">\n  <url><loc>https?:\/\/[^<]+\/<\/loc><\/url>\n<\/urlset>/);
+        assert.match(map.text, /<urlset xmlns="http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9">\n  <url><loc>https?:\/\/[^<]+\/<\/loc><\/url>\n  <url><loc>https?:\/\/[^<]+\/rules<\/loc><\/url>\n<\/urlset>/);
         const llms = await t.get('/llms.txt');
         assert.match(llms.text, /OpenVibe Connect/);
         assert.match(llms.text, /\n## Optional\n/);

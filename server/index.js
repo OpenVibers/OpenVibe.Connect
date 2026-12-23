@@ -23,6 +23,7 @@ function createLifecycle({ server, ctx, exit, signals, timers = [], extra = [] }
             () => ctx.proxy.stop(),
             () => { clearInterval(ctx.expiryTimer); if (ctx.deadlineRun) clearTimeout(ctx.deadlineRun.timer); },
             () => ctx.gate.stop(),
+            () => { if (ctx.reportLimit) ctx.reportLimit.stop(); },
             () => ctx.keys.client.stop(),
             async () => { clearInterval(ctx.telemetryTick); if (ctx.retention) await ctx.retention.stop(); if (ctx.telemetry) await ctx.telemetry.stop(); },
             () => ctx.s.close(),

@@ -4,7 +4,7 @@
 const express = require('express');
 const agentLayer = require('openvibe-shared/agent-layer');
 
-const TWIN_PATH_RE = /^\/$/;
+const TWIN_PATH_RE = /^\/(?:rules)?$/;
 const twins = require('openvibe-sdk/site').createTwins({ express, agentLayer, paths: TWIN_PATH_RE });
 
 module.exports = { TWIN_PATH_RE, mountTwins: twins.mountTwins, renderWithRouter: twins.renderWithRouter };
