@@ -468,11 +468,21 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
      * One decision on reports, kept (plan 111): `update` changes the reports (its $1 is the staff subject, $2 their
      * name, its own values start at $3) and RETURNs their ids, and each changed report gets a row in its history in
      * the same statement. A report the update did not change (decided a moment before by someone else) gets none.
+     * The decision it replaces is kept first when its history lacks it: the release before this one runs on the same
+     * schema (the migration only expands) and decides without a row, so a reopen or a close over it would otherwise
+     * wipe out who decided. `was` reads the reports as they were before this statement (one snapshot), and a decision
+     * this code made has its row at exactly its handled_at (one now() for the update and the insert).
      * Returns how many reports changed.
      */
     function decide(action, staff, update, values) {
         if (!DECISIONS.has(action)) throw new Error(`not a report decision: ${action}`);
-        return db.exec(`WITH changed AS (${update})
+        return db.exec(`WITH changed AS (${update}),
+                             was AS (SELECT o.id, o.status, o.handled_by, o.handled_at FROM share_reports o JOIN changed c ON c.id = o.id),
+                             kept AS (INSERT INTO share_report_decisions (report_id, action, decided_by, decided_at)
+                                      SELECT w.id, w.status, w.handled_by, w.handled_at FROM was w
+                                       WHERE w.status IN ('closed_share', 'dismissed') AND w.handled_at IS NOT NULL
+                                         AND NOT EXISTS (SELECT 1 FROM share_report_decisions d
+                                                          WHERE d.report_id = w.id AND d.action = w.status AND d.decided_at = w.handled_at))
                         INSERT INTO share_report_decisions (report_id, action, decided_by, decided_name)
                         SELECT id, '${action}', $1, $2::text FROM changed`, [staff.subject, staff.username ? String(staff.username).slice(0, 64) : null, ...values]);
     }

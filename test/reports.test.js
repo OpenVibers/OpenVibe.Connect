@@ -269,6 +269,32 @@ const SAME = { origin: 'https://connect.openvibe.website' };
             await ad.erase([kim.subject]);
             const rows = await t.ctx.s.db.many('SELECT action, decided_by, decided_name FROM share_report_decisions WHERE report_id = $1', [id]);
             assert.deepStrictEqual(rows.map((d) => [d.action, d.decided_by, d.decided_name]), [['dismissed', null, null]]);
+            // The decision in force names them too: it goes, or the history row is theirs again by its report and time.
+            const report = await t.ctx.s.db.one('SELECT status, handled_by, handled_at FROM share_reports WHERE id = $1', [id]);
+            assert.deepStrictEqual([report.status, report.handled_by], ['dismissed', null], 'the report keeps its decision, not who made it');
+            assert.ok(report.handled_at, 'and when');
+            assert.equal(Number(await t.ctx.s.db.value('SELECT count(*)::int FROM share_reports WHERE handled_by = $1', [kim.subject])), 0);
+        });
+
+        await check('a decision the release before this one made, with no history row, is kept when it is reopened or overruled', async () => {
+            const db = t.ctx.s.db;
+            const ann = t.network.addUser('ann_rpt', { role: 'admin' });
+            const post = (id, action) => t.get(`/admin/reports/${id}/${action}`, { ...SAME, as: ann, form: {}, method: 'POST' });
+            const story = async (id) => (await db.many('SELECT action, decided_by, decided_name FROM share_report_decisions WHERE report_id = $1 ORDER BY decided_at, id', [id]))
+                .map((d) => `${d.action}:${d.decided_by === staff.subject ? 'staff' : d.decided_by === ann.subject ? 'ann' : d.decided_by}:${d.decided_name}`);
+            const den = await t.makeShare(sam, { label: 'yard', port: app.port });
+            const a = (await t.ctx.shares.report({ host: den.share.host, reason: 'other' })).id;
+            const b = (await t.ctx.shares.report({ host: den.share.host, reason: 'abuse' })).id;
+            // The release before this one (origin/main) runs on the expanded schema: its dismissal writes no history row.
+            await db.exec("UPDATE share_reports SET status = 'dismissed', handled_by = $2, handled_at = now() WHERE id = $1 AND status = 'open'", [a, staff.subject]);
+            assert.equal((await post(a, 'reopen')).status, 303);
+            assert.deepStrictEqual(await story(a), ['dismissed:staff:null', 'reopened:ann:ann_rpt'], 'who dismissed it is not lost on reopen');
+            // Its close, then a close from this release's stale queue on the other report: both kept, each once.
+            await db.exec("UPDATE share_reports SET status = 'dismissed', handled_by = $2, handled_at = now() WHERE id = $1 AND status = 'open'", [b, staff.subject]);
+            assert.equal((await post(b, 'close')).status, 303);
+            assert.deepStrictEqual(await story(b), ['dismissed:staff:null', 'closed_share:ann:ann_rpt'], 'a close over its dismissal keeps the dismissal');
+            assert.equal((await post(b, 'reopen')).status, 303);
+            assert.deepStrictEqual(await story(b), ['dismissed:staff:null', 'closed_share:ann:ann_rpt', 'reopened:ann:ann_rpt'], 'a decision this release made is not written twice');
         });
 
         await check('the account goes with the reporter; the report stays', async () => {
