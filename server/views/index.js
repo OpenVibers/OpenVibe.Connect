@@ -8,6 +8,7 @@
  */
 const kit = require('openvibe-shared/kit');
 const sc = require('openvibe-shared/showcase');
+const glyphs = require('openvibe-shared/glyphs');
 const { esc } = require('../render/html');
 
 const CLIENT_URL = (base) => `${base}/ov-connect.js`;
@@ -55,6 +56,38 @@ function picker(mode = 'named') {
     // The ghost cursor (openvibe-shared 4.106.0 motion.js) walks the three choices; the server draws "named" chosen.
     return `<div class="cn-pick" role="img" aria-label="Choosing who can open a share" data-ov-ghost>${Object.entries(MODE_TEXT).map(([k, v], i) => `<span class="cn-pick-row${k === mode ? ' is-on' : ''}" data-ov-ghost-step="${i + 1}"><i></i>${esc(v)}</span>`).join('')}
 <span class="cn-pick-names"><b>@sam</b><b>@riley</b></span></div>`;
+}
+
+/**
+ * Link's tools (plan 286, the Link family 12-05): the same row as Network's strip on openvibe.link and its machines hub
+ * (OpenVibe.Network server/link/strip.js), with Connect's own Shares among them, so the addresses read as one product.
+ * Each entry is a real page: the machines hub, its pairing door (/pair lands on /machines?pair=1), and the cards of
+ * Link's home page (/send lands on #send). Jobs are a tab on each machine's card and automations have no page yet, so
+ * neither is listed until it has an address of its own.
+ */
+const LINK_SITE = 'https://openvibe.link';
+const LINK_TOOLS = [
+    { id: 'machines', label: 'Your machines', short: 'Machines', href: `${LINK_SITE}/machines`, glyph: 'computer' },
+    { id: 'shares', label: 'Your shares', short: 'Shares', href: '/', glyph: 'plug' },
+    { id: 'send', label: 'Send a file', short: 'Send', href: `${LINK_SITE}/#send`, glyph: 'send' },
+    { id: 'pair', label: 'Pair a computer', short: 'Pair', href: `${LINK_SITE}/pair`, glyph: 'plus' },
+    { id: 'browsing', label: 'Browse through a machine', short: 'Browse', href: `${LINK_SITE}/#browsing`, glyph: 'globe' },
+    { id: 'install', label: 'Install Link', short: 'Install', href: `${LINK_SITE}/#install`, glyph: 'download' },
+];
+const MACHINE_ID = /^[A-Za-z0-9_-]{1,80}$/;
+
+/**
+ * The strip. Shares is marked: the page itself on the front door, the section you are in on a share's page. `machineId`:
+ * the computer that serves this share, so Machines opens its card on the hub (the hub scrolls to #machine-<id>).
+ */
+function linkTools({ page = true, machineId = null } = {}) {
+    const links = LINK_TOOLS.map((t) => {
+        const on = t.id === 'shares';
+        const href = t.id === 'machines' && machineId && MACHINE_ID.test(String(machineId)) ? `${t.href}#machine-${machineId}` : t.href;
+        return `<a class="cn-tools-a${on ? ' is-on' : ''}" href="${esc(href)}" title="${esc(t.label)}"${on ? ` aria-current="${page ? 'page' : 'true'}"` : ''}>`
+            + `${glyphs.svg(t.glyph, { size: 18 })}<span class="cn-tools-l">${esc(t.label)}</span><span class="cn-tools-s">${esc(t.short)}</span></a>`;
+    }).join('');
+    return `<nav class="cn-tools" aria-label="Link tools">${links}</nav>`;
 }
 
 function shareRow(s, { connected }) {
@@ -204,7 +237,7 @@ function home({ viewer, shares = [], connectedIds = new Set(), stats = {}, baseU
             ],
         },
     });
-    const yours = yourShares({ viewer, shares, connectedIds, form, domain });
+    const yours = linkTools() + yourShares({ viewer, shares, connectedIds, form, domain });
     const at = body.indexOf('<section class="sc-room-scenes"');
     return `<div class="cn-wrap">${at < 0 ? body + yours : body.slice(0, at) + yours + body.slice(at)}</div>`;
 }
@@ -395,6 +428,7 @@ ${closesField('keep', { keep: share.expires_at ? `As it is: ${until(share.expire
 </section>`;
     return `<div class="cn-wrap cn-page">
 <p class="cn-back"><a href="/">${kit.icon('back')} Your shares</a></p>
+${linkTools({ page: false, machineId: share.node && share.node.id })}
 ${notice ? `<p class="cn-notice" role="status">${esc(notice)}</p>` : ''}
 ${error ? `<p class="cn-error" role="alert">${esc(error)}</p>` : ''}
 <header class="cn-head" data-cn-share="${esc(share.id)}"><span class="cn-state ${closed ? 'is-closed' : connected ? 'is-on' : 'is-off'}" role="status" aria-live="polite"><i aria-hidden="true"></i><span>${esc(state)}</span></span>
@@ -514,4 +548,4 @@ function message({ title, text, link = null }) {
 
 function notFound() { return message({ title: 'Not found', text: 'There is no page here.', link: { href: '/', label: 'OpenVibe Connect' } }); }
 
-module.exports = { home, yourShares, sharePage, grantDenied, oauthConsent, reportForm, rulesPage, reportsAdmin, message, notFound, MODE_TEXT, fmtBytes, ago, until, requestRow, size };
+module.exports = { home, yourShares, linkTools, LINK_TOOLS, sharePage, grantDenied, oauthConsent, reportForm, rulesPage, reportsAdmin, message, notFound, MODE_TEXT, fmtBytes, ago, until, requestRow, size };
