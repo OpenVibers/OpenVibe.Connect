@@ -25,8 +25,10 @@
  *   - a request takes its number in this process's minute before it asks (n), and is checked and counted in one step
  *     on that hash as "this replica's n-th request": refused when the sum without it has reached the minute; either
  *     way this replica's field becomes at least n. A request's count is thus absolute, never "one more": the same
- *     question arriving late, twice, or after the recovery write that already carries it settles one count. As in
- *     the process scope, a refused request counts too; it comes only once the minute is full, so it changes no answer;
+ *     question arriving late, twice, or after the recovery write that already carries it settles one count, and
+ *     the same question asked twice gets the same answer (a request never counts against itself; Valkey keeps which
+ *     numbers it admitted). As in the process scope, a refused request counts too; it comes only once the minute is
+ *     full, so it changes no answer;
  *   - bytes are written about once a second and on each check that is a second old; an owner over the allowance is
  *     refused on every replica within about a second. Bytes moved before midnight are settled on their own day, and
  *     stop() waits for a write already on its way before the last one.
@@ -46,10 +48,14 @@ const DAY_TTL_S = 2 * 86400;
 const MINUTE_MS = 60_000;
 const MINUTE_TTL_S = 120;
 // KEYS[1] the hash (a share's minute, an owner's day); ARGV: this replica's field, its running total n, the TTL, the
-// limit (0: settle only; otherwise n is this replica's n-th request, refused when every replica's sum without it,
-// counting this replica as at least n - 1, has reached the limit). Either way the field becomes the larger of what it
-// holds and n, so the same call twice counts once. Returns { every replica's sum, this replica's stored total,
-// 1 when refused } (sum and total as strings).
+// limit (0: settle only; otherwise n is this replica's n-th request). Either way the field becomes the larger of what
+// it holds and n, so the same call twice counts once. With a limit, KEYS[2] is this replica's bitmap of the numbers
+// it admitted in that minute, and the request is refused when every replica's sum without it has reached the limit:
+// this replica counts as its requests other than this one (n - 1, or one less than what it holds once that already
+// carries n), so a request never refuses itself. A number admitted once is admitted again by the same call (a retry,
+// a reply lost on a reconnect): the decision is made once and the bitmap keeps it; a refusal stays one, since a sum
+// only grows. Only admitted numbers are marked, and an admitted n is at most the limit, so the bitmap stays small.
+// Returns { every replica's sum, this replica's stored total, 1 when refused } (sum and total as strings).
 const COUNT_SCRIPT = `
 local stored = tonumber(redis.call('HGET', KEYS[1], ARGV[1]) or '0')
 local others = 0 - stored
@@ -57,10 +63,15 @@ for _, x in ipairs(redis.call('HVALS', KEYS[1])) do others = others + tonumber(x
 local n = tonumber(ARGV[2])
 local max = tonumber(ARGV[4])
 local refused = 0
-if max > 0 then
-  local before = stored
-  if n - 1 > before then before = n - 1 end
-  if others + before >= max then refused = 1 end
+if max > 0 and redis.call('GETBIT', KEYS[2], n) == 0 then
+  local before = n - 1
+  if stored > n then before = stored - 1 end
+  if others + before >= max then
+    refused = 1
+  else
+    redis.call('SETBIT', KEYS[2], n, 1)
+    redis.call('EXPIRE', KEYS[2], tonumber(ARGV[3]))
+  end
 end
 local cur = stored
 if n > cur then cur = n end
@@ -91,9 +102,10 @@ function createShareLimits({
         answer.catch(() => {});
         return Promise.race([answer, late]).finally(() => clearTimer(timer));
     }
-    /** One script call: { sum, mine (this replica's stored total), refused }, or a throw. */
-    async function count(key, total, ttl, limit) {
-        const r = await bounded(() => client.ovShareCount(1, key, replica, String(total), String(ttl), String(limit)));
+    /** One script call: { sum, mine (this replica's stored total), refused }, or a throw. keys: the hash, and with a
+     *  limit this replica's admitted bitmap. */
+    async function count(keys, total, ttl, limit) {
+        const r = await bounded(() => client.ovShareCount(keys.length, ...keys, replica, String(total), String(ttl), String(limit)));
         const sum = Number(r && r[0]); const mine = Number(r && r[1]);
         if (!Number.isFinite(sum) || !Number.isFinite(mine)) throw new Error('unexpected answer');
         return { sum, mine, refused: Number(r[2]) === 1 };
@@ -146,6 +158,7 @@ function createShareLimits({
         return m;
     }
     const minuteKey = (m) => valkey.key('share-requests', String(m.start / 1000), m.share);
+    const admittedKey = (m) => valkey.key('share-admitted', String(m.start / 1000), m.share, replica);
     function answered(m, r) {
         m.settled = Math.max(m.settled, r.mine);
         m.mine = Math.max(m.mine, r.mine);
@@ -157,7 +170,7 @@ function createShareLimits({
         const n = ++m.mine;
         if (!resting('requests')) {
             try {
-                const r = await count(minuteKey(m), n, MINUTE_TTL_S, perMinute);
+                const r = await count([minuteKey(m), admittedKey(m)], n, MINUTE_TTL_S, perMinute);
                 answered(m, r);
                 worked('requests');
                 return r.refused;
@@ -223,7 +236,7 @@ function createShareLimits({
         e.readAt = now();
         e.busy = (async () => {
             try {
-                const r = await count(valkey.key('share-bytes', e.day, e.owner), value, DAY_TTL_S, 0);
+                const r = await count([valkey.key('share-bytes', e.day, e.owner)], value, DAY_TTL_S, 0);
                 e.settled = Math.max(e.settled, r.mine);
                 e.others = Math.max(0, r.sum - r.mine);
                 e.failed = false;
@@ -248,7 +261,7 @@ function createShareLimits({
      *  (writing nothing). */
     async function probe(name) {
         try {
-            await count(valkey.key(`share-${name}`, 'probe'), 0, MINUTE_TTL_S, 0);
+            await count([valkey.key(`share-${name}`, 'probe')], 0, MINUTE_TTL_S, 0);
             worked(name);
         } catch (err) {
             failed(name, err);
@@ -268,7 +281,7 @@ function createShareLimits({
             if (m.held <= m.settled) return;
             asked.requests = true;
             try {
-                answered(m, await count(minuteKey(m), m.held, MINUTE_TTL_S, 0));
+                answered(m, await count([minuteKey(m)], m.held, MINUTE_TTL_S, 0));
                 worked('requests');
             } catch (err) {
                 failed('requests', err);

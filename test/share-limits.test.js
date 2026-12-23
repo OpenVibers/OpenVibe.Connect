@@ -5,8 +5,13 @@ const assert = require('node:assert/strict');
 const configLib = require('../server/config');
 const { createShareLimits } = require('../server/edge/share-limits');
 const { createServiceReadiness } = require('../server/observability');
+const { runScript } = require('./helpers/lua');
 const { boot } = require('./helpers/boot');
 const { check, done } = require('./helpers/check');
+
+// Every error the production script raised: the code under test counts one as a Valkey failure, so it is checked
+// on its own at the end.
+const scriptErrors = [];
 
 /**
  * One in-memory Valkey that several "replicas" share: the commands the share limits use, nothing more.
@@ -21,7 +26,8 @@ const { check, done } = require('./helpers/check');
  */
 function fakeValkey({ prefix = 'ov:connect:' } = {}) {
     const data = new Map();
-    const state = { down: false, broken: new Set(), hang: false, hold: null, loseReply: 0, calls: 0, held: [], pingHold: false, pings: [] };
+    const ttl = new Map();
+    const state = { down: false, broken: new Set(), hang: false, hold: null, loseReply: 0, calls: 0, held: [], pingHold: false, pings: [], scripts: {} };
     function run(kind, apply) {
         state.calls++;
         if (state.down || state.broken.has(kind)) return Promise.reject(new Error('connection refused'));
@@ -33,20 +39,17 @@ function fakeValkey({ prefix = 'ov:connect:' } = {}) {
         return Promise.resolve(out);
     }
     const client = {
-        defineCommand(name) {
-            // server/edge/share-limits.js' script: this replica's field becomes the larger of what it holds and n;
-            // with a limit, n is its n-th request, refused when the sum without it has reached the limit; answer the sum.
-            client[name] = (n, key, field, total, ttl, limit) => run(key.includes(':share-bytes:') ? 'bytes' : 'requests', () => {
-                const h = data.get(key) instanceof Map ? data.get(key) : new Map();
-                const stored = Number(h.get(field) || 0);
-                let others = -stored;
-                for (const v of h.values()) others += v;
-                const want = Number(total);
-                const refused = Number(limit) > 0 && others + Math.max(stored, want - 1) >= Number(limit) ? 1 : 0;
-                const cur = Math.max(stored, want);
-                if (cur > stored) { h.set(field, cur); data.set(key, h); }
-                return [String(others + cur), String(cur), refused];
-            });
+        // The script server/edge/share-limits.js defines, run as Valkey runs it (test/helpers/lua.js): the fake holds
+        // no counting logic of its own, so a change to the production Lua changes what these tests see.
+        defineCommand(name, { lua }) {
+            assert.equal(typeof lua, 'string', 'a script is defined with its Lua');
+            state.scripts[name] = lua;
+            client[name] = (numKeys, ...args) => {
+                const keys = args.slice(0, numKeys); const argv = args.slice(numKeys);
+                return run(keys[0].includes(':share-bytes:') ? 'bytes' : 'requests', () => {
+                    try { return runScript(lua, keys, argv, data, ttl); } catch (err) { scriptErrors.push(err); throw err; }
+                });
+            };
         },
     };
     const release = () => { for (const h of state.held.splice(0)) h.ok(); };
@@ -54,7 +57,7 @@ function fakeValkey({ prefix = 'ov:connect:' } = {}) {
     const pong = (ok = true) => { for (const p of state.pings.splice(0)) p(ok ? { ok: true, detail: { store: 'valkey' } } : { ok: false, error: 'valkey: connection refused' }); };
     const sumOf = (suffix) => {
         let total = 0;
-        for (const [k, v] of data) if (k.endsWith(suffix)) total += v instanceof Map ? [...v.values()].reduce((x, y) => x + y, 0) : Number(v);
+        for (const [k, v] of data) if (k.endsWith(suffix) && v instanceof Map) total += [...v.values()].reduce((x, y) => x + Number(y), 0);
         return total;
     };
     /** Every byte Valkey holds for an owner's day. */
@@ -68,7 +71,7 @@ function fakeValkey({ prefix = 'ov:connect:' } = {}) {
             return state.down || state.hang ? { ok: false, error: 'valkey: connection refused' } : { ok: true, detail: { store: 'valkey' } };
         },
     };
-    return { valkey, state, data, release, fail, pong, bytesOf, requestsOf };
+    return { valkey, state, data, ttl, release, fail, pong, bytesOf, requestsOf };
 }
 
 /** Timers the test fires by hand: the bound on a Valkey wait passes only when fire() says so. */
@@ -449,6 +452,86 @@ const K = 1024;
         }
     });
 
+    await check('replayed-decision: the last admitted request, its reply lost and the call resent, is still admitted', async () => {
+        // A limit of one: the visitor's only request is admitted, the reply is lost on a reconnect, the client resends
+        // the same call and that answer is the first one Connect receives, before the bound.
+        clock = Date.parse('2026-12-22T15:10:05Z');
+        const one = config({ CONNECT_SHARED_LIMITS: '1', CONNECT_REQUESTS_PER_MINUTE: '1' });
+        const { valkey, state, requestsOf } = fakeValkey();
+        const timers = manualTimers();
+        const a = on(valkey, { ...timers, config: one });
+        state.hold = 'write';
+        const asking = a.overRate(share);
+        await turn();
+        const [call] = state.held.splice(0);
+        state.hold = null;
+        call.apply();   // the call lands; its reply is lost
+        call.ok();      // the resent call lands and answers
+        assert.equal(await asking, false, 'the visitor\'s only request is admitted, not refused by its own replay');
+        assert.equal(timers.fire(), 0, 'answered within the bound');
+        assert.equal(requestsOf('2026-12-22T15:10:05Z', share.id), 1, 'counted once');
+        assert.equal(a.status().counters.requests.counting, 'shared');
+        assert.equal(await a.overRate(share), true, 'the next request is over the minute');
+        await a.stop();
+
+        // The default limit of three: the third (the last admitted) replayed is admitted, the fourth is not.
+        clock = Date.parse('2026-12-22T15:11:05Z');
+        const v = fakeValkey();
+        const b = on(v.valkey, manualTimers());
+        assert.equal(await b.overRate(share), false);
+        assert.equal(await b.overRate(share), false);
+        v.state.hold = 'write';
+        const third = b.overRate(share);
+        await turn();
+        const [again] = v.state.held.splice(0);
+        v.state.hold = null;
+        again.apply(); again.apply(); again.ok();   // landed, resent, resent again
+        assert.equal(await third, false, 'the third request keeps its answer');
+        assert.equal(v.requestsOf('2026-12-22T15:11:05Z', share.id), 3);
+        assert.equal(await b.overRate(share), true, 'the fourth is over');
+        await b.stop();
+    });
+
+    await check('replayed-decision: an admitted request keeps its answer when another replica counted before the resend lands', async () => {
+        clock = Date.parse('2026-12-22T15:12:05Z');
+        const one = config({ CONNECT_SHARED_LIMITS: '1', CONNECT_REQUESTS_PER_MINUTE: '1' });
+        const { valkey, state, requestsOf } = fakeValkey();
+        const a = on(valkey, { ...manualTimers(), config: one });
+        const b = on(valkey, { ...manualTimers(), config: one });
+        state.hold = 'write';
+        const asking = a.overRate(share);
+        await turn();
+        const [call] = state.held.splice(0);
+        state.hold = null;
+        call.apply();                                   // A's request lands and is admitted; its reply is lost
+        assert.equal(await b.overRate(share), true, 'the minute is full for B');
+        call.ok();                                      // A's resent call lands after B's
+        assert.equal(await asking, false, 'A\'s request is answered as it was decided: admitted');
+        assert.equal(requestsOf('2026-12-22T15:12:05Z', share.id), 2, 'A\'s request once and B\'s refused one');
+
+        // A refusal stays one when it is resent.
+        state.hold = 'write';
+        const refused = b.overRate(share);
+        await turn();
+        const [no] = state.held.splice(0);
+        state.hold = null;
+        no.apply(); no.ok();
+        assert.equal(await refused, true, 'a refused request resent is still refused');
+        await a.stop(); await b.stop();
+    });
+
+    await check('replayed-decision: the admitted numbers stay small and expire with their minute', async () => {
+        clock = Date.parse('2026-12-22T15:13:05Z');
+        const { valkey, data, ttl } = fakeValkey();
+        const a = on(valkey);
+        for (let i = 0; i < 10; i++) await a.overRate(share);
+        const marks = [...data].filter(([k]) => k.includes(':share-admitted:'));
+        assert.equal(marks.length, 1, 'one bitmap for this replica\'s minute of this share');
+        assert.deepEqual([...marks[0][1].bits].sort((x, y) => x - y), [1, 2, 3], 'only the three admitted numbers are marked');
+        assert.equal(ttl.get(marks[0][0]), 120, 'it expires with the minute\'s count');
+        await a.stop();
+    });
+
     await check('cold-mixed-readiness: a healthy ping verifies no counter: unverified until both counters have answered', async () => {
         clock = Date.parse('2026-12-22T16:00:05Z');
         const s = { db: { ready: async () => ({ ok: true, detail: 'test' }) } };
@@ -573,6 +656,10 @@ const K = 1024;
         assert.equal(ready.checks.share_limits.status, 'fail', 'the ping answered, but bytes count here now');
         assert.equal(ready.checks.share_limits.detail.counting, 'process');
         assert.equal(ready.checks.share_limits.detail.counters.bytes.counting, 'process');
+    });
+
+    await check('the production script ran without an error in every check', async () => {
+        assert.deepEqual(scriptErrors.map((e) => e.message), []);
     });
 
     done();

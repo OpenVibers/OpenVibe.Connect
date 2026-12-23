@@ -168,7 +168,7 @@ rules and owner settings. `ov test` runs the same.
   goes on with the same running totals in its own memory (folded into Valkey at its next answer), and
   `/api/ready` shows `share_limits` failed per counter (requests, bytes) meanwhile, with what Valkey has not
   confirmed (`unsettled`). A request is counted as "this replica's n-th", never "one more", so a late or resent
-  call counts once. Until both counters' own calls have answered (a ping is not enough) it says `unverified`.
+  call counts once and gets the same answer (Valkey keeps which numbers it admitted). Until both counters' own calls have answered (a ping is not enough) it says `unverified`.
 
 ## Documentation
 
