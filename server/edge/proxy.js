@@ -7,6 +7,7 @@
  *   upgrade(req, socket, head)     a WebSocket upgrade: after the gate, a byte pipe to the local port
  *   isShareHost(host)              is this host a share's (the naming rule only)
  *   flush()                        write the counters gathered in memory (every 30 s, and on stop)
+ *   policyChanged(share)           who may open it changed: what is open for someone now left out ends at once
  *
  * The share comes from the Host header nginx sets ($host), never from X-Forwarded-Host or any other header a
  * visitor controls. The local app receives the request with Host `localhost:<port>`, the share's host in
@@ -67,6 +68,50 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
     function forget(host) {
         const p = parseHost(host, domain);
         if (p) for (const d of domain) cache.delete(`${p.label}--${p.handle}.${d}`);
+    }
+
+    // What is open through each share now (event streams, downloads, sockets), and each share as its last change of who
+    // may open it left it: a person the owner takes off loses what they have open at once, not at their next request.
+    const open = new Map();           // share id → Set of { who, version, end }
+    const changed = new Map();        // share id → the share after its newest policy change seen here
+    /** May what `who` opened under policy `version` stay open on `share` as it is now? */
+    function stays(share, who, version) {
+        if (share.status !== 'active') return false;
+        if (who.apiKey) return true;                              // a key is not tied to the rule; revoking it is its own step
+        if (who.oauth) return share.policy_version === version;  // its token stopped with the change (oauth.js)
+        return shares.allows(share, who);
+    }
+    /** Is a request let in on `share` (perhaps read before a change) still let in by the newest change seen here? */
+    function current(share, who) {
+        const c = changed.get(share.id);
+        return !c || c.policy_version <= share.policy_version || stays(c, who, share.policy_version);
+    }
+    function hold(share, who, end) {
+        const entry = { who, version: share.policy_version, end };
+        let set = open.get(share.id);
+        if (!set) open.set(share.id, (set = new Set()));
+        set.add(entry);
+        return () => { set.delete(entry); if (!set.size && open.get(share.id) === set) open.delete(share.id); };
+    }
+    /**
+     * Who may open a share changed (the API, the share page, a party's members): its cache goes, and what is open for
+     * someone the new rule leaves out ends now. An older change told late never wins over a newer one. → how many ended.
+     */
+    function policyChanged(share) {
+        if (!share || !share.id) return 0;
+        forget(share.host);
+        const prev = changed.get(share.id);
+        const now_ = prev && prev.policy_version > share.policy_version ? prev : share;
+        changed.delete(share.id);
+        changed.set(share.id, now_);
+        if (changed.size > 5000) changed.delete(changed.keys().next().value);
+        let ended = 0;
+        for (const e of [...(open.get(share.id) || [])]) {
+            if (e.version === now_.policy_version || stays(now_, e.who, e.version)) continue;
+            try { e.end(); } catch { /* already gone */ }
+            ended++;
+        }
+        return ended;
     }
 
     function counter(shareId) {
@@ -242,6 +287,8 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             const { ours } = gate.splitCookies(req.headers.cookie);
             who = ours ? gate.verify(ours, share) : null;
         }
+        // The share was read before a change that leaves this person out (the lookup or a check above waited): not in.
+        if (who && !current(share, who)) who = null;
         if (!who) {
             const url = grantUrl(share, parsedPath);
             if (wantsHtml(req)) { res.writeHead(302, { location: url, 'cache-control': 'no-store', 'cloudflare-cdn-cache-control': 'no-store' }); res.end(); return null; }
@@ -425,6 +472,16 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             onPause() { req.pause(); },
             onResume() { req.resume(); },
         });
+        const letGo = hold(share, who, () => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(headTimer);
+            rec.error = 'access_changed';
+            tunnel.abort(id, 'access_changed');
+            if (res.headersSent) res.destroy();
+            else sendProblem(req, res, 403, 'access_changed', 'You can no longer open this', `The owner changed who can open ${share.host}.`);
+        });
+        res.on('close', letGo);
         headTimer = setTimeout(() => {
             if (res.headersSent || finished) return;
             finished = true;
@@ -497,6 +554,8 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             onPause() { socket.pause(); },
             onResume() { socket.resume(); },
         });
+        const letGo = hold(share, who, () => { rec.error = 'access_changed'; if (tunnel.streams.has(id)) tunnel.abort(id, 'access_changed'); socket.destroy(); });
+        socket.on('close', letGo);
         tunnel.send({ t: 'raw', id, head: headText });
         if (head && head.length) { addBytes(share, 'in', head.length); rec.in += head.length; tunnel.data(id, head); }
         socket.on('data', (chunk) => {
@@ -597,7 +656,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         });
     }
 
-    return { handle, upgrade, isShareHost, flush, forget, denied, stop, responseHeaders, forwardHeaders, deliverHook, fetchThrough, inspector };
+    return { handle, upgrade, isShareHost, flush, forget, policyChanged, denied, stop, responseHeaders, forwardHeaders, deliverHook, fetchThrough, inspector };
 }
 
 /** Write an HTTP answer straight to an upgrade's socket (the gate's 302/401/404/502 before any tunnel opens). */

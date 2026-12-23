@@ -121,7 +121,7 @@ function createPageRoutes(ctx) {
         if (!share) return undefined;
         try {
             const updated = await shares.setPolicy(owner(req), share.id, { mode: req.body.mode, named: req.body.named, confirm_named: req.body.confirm_named, port: req.body.port === undefined || req.body.port === '' ? undefined : Number(req.body.port), expires_in: req.body.expires_in === undefined ? undefined : req.body.expires_in, offline_site: req.body.offline_site });
-            proxy.forget(updated.host);
+            proxy.policyChanged(updated);
             return res.redirect(303, `/shares/${encodeURIComponent(share.id)}?saved=1`);
         } catch (err) {
             if (!(err instanceof ShareError)) throw err;
