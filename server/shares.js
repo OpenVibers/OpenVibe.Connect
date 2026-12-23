@@ -476,6 +476,12 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
             // stale queue): a close with no report behind it could not be reopened, and a later dismissal would undo it.
             await db.exec(`UPDATE share_reports SET status = 'closed_share', handled_by = $2, handled_at = now()
                             WHERE share_id = $1 AND (status = 'open' OR (id = $3 AND status = 'dismissed'))`, [r.share_id, staff.subject, r.id]);
+            // A share that was closed already (a close overturned and now upheld, or a dismissal a moment before
+            // this close) is closed after this report from now on, so the close on record is the one in force: its
+            // address says why and its owner cannot make it again. Run after the reports are settled, so a dismissal
+            // racing this close cannot clear it again.
+            await db.exec(`UPDATE shares SET closed_reason = 'report', updated_at = now()
+                            WHERE id = $1 AND status <> 'active' AND closed_reason IS DISTINCT FROM 'report'`, [r.share_id]);
             return { action, share: await get(r.share_id) };
         }
         if (action === 'dismiss') {

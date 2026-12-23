@@ -149,6 +149,55 @@ const SAME = { origin: 'https://connect.openvibe.website' };
             assert.match((await t.share(deli.share.host, '/', { headers: { accept: 'text/html' } })).text, /after a report/);
         });
 
+        await check('an overturned close looked at again can be upheld: the close then stands, and a stale "Keep it closed" is not lost', async () => {
+            const post = (id, action, opts = {}) => t.get(`/admin/reports/${id}/${action}`, { ...SAME, as: staff, form: {}, method: 'POST', ...opts });
+            const bar = await t.makeShare(sam, { label: 'bar', port: app.port });
+            const { id } = await t.ctx.shares.report({ host: bar.share.host, reason: 'phishing' });
+            const reason = async () => (await t.ctx.shares.get(bar.share.id)).closed_reason;
+            const remake = () => t.get('/api/v1/shares', { as: sam, json: { label: 'bar', port: app.port } });
+            assert.equal((await post(id, 'close')).status, 303);
+            assert.equal((await post(id, 'reopen')).status, 303);
+            // Signed out, nothing moves: the sign-in page, and the report stays where it is.
+            const out = await t.get(`/admin/reports/${id}/dismiss`, { ...SAME, form: {}, method: 'POST' });
+            assert.equal(out.status, 303);
+            assert.doesNotMatch(out.headers.get('location'), /done=/);
+            assert.equal((await t.ctx.s.db.one('SELECT status FROM share_reports WHERE id = $1', [id])).status, 'open');
+            // A page loaded while it was open: one member of staff dismisses it (overturned), another keeps it closed.
+            assert.equal((await post(id, 'dismiss')).status, 303);
+            assert.equal(await reason(), null);
+            assert.equal((await post(id, 'close')).status, 303);
+            assert.equal((await t.ctx.s.db.one('SELECT status FROM share_reports WHERE id = $1', [id])).status, 'closed_share');
+            assert.equal(await reason(), 'report', 'the close on record is the close in force');
+            assert.equal((await remake()).status, 409, 'its owner cannot make it again');
+            assert.match((await t.share(bar.share.host, '/', { headers: { accept: 'text/html' } })).text, /after a report/, 'the address says why again');
+            // Overturned, then someone writes in again: the reopened report can be upheld from the queue.
+            assert.equal((await post(id, 'reopen')).status, 303);
+            assert.equal((await post(id, 'dismiss')).status, 303);
+            assert.equal(await reason(), null);
+            assert.equal((await post(id, 'reopen')).status, 303);
+            const queue = (await t.get('/admin/reports', { as: staff })).text;
+            assert.ok(queue.includes(`action="/admin/reports/${id}/close"`), 'staff can keep it closed');
+            assert.equal((await post(id, 'close')).status, 303);
+            assert.equal(await reason(), 'report');
+            assert.equal((await remake()).status, 409);
+        });
+
+        await check('a decided row wraps on a phone: every part of its head may break, a 60-letter username too', async () => {
+            const css = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'css', 'connect.css'), 'utf8');
+            const wraps = (tag) => [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)]
+                .some(([, sel, body]) => sel.split(',').map((x) => x.trim()).includes(`.cn-report-head ${tag}`) && /overflow-wrap:\s*anywhere/.test(body));
+            const handle = 'u'.repeat(60);
+            const html = require('../server/views').reportsAdmin({
+                reports: [{ id: 'rpt_a', host: `a--${handle}.openvibe.link`, owner_username: handle, mode: 'owner', share_status: 'revoked', reason: 'phishing', created_at: new Date() }],
+                decided: [{ id: 'rpt_b', host: `a--${handle}.openvibe.link`, owner_username: handle, status: 'closed_share', reason: 'phishing', handled_at: new Date() }],
+            });
+            const heads = [...html.matchAll(/<div class="cn-report-head">([\s\S]*?)<\/div>/g)].map((m) => m[1]);
+            assert.equal(heads.length, 2);
+            for (const head of heads) {
+                for (const [, tag] of head.matchAll(/<([a-z]+)[\s>]/g)) assert.ok(wraps(tag), `.cn-report-head ${tag} wraps`);
+            }
+        });
+
         await check('the account goes with the reporter; the report stays', async () => {
             const { TABLES } = require('../server/identity/account-data');
             const map = TABLES.find((x) => x.table === 'share_reports');
