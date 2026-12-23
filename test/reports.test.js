@@ -246,8 +246,8 @@ const SAME = { origin: 'https://connect.openvibe.website' };
             // As the release before this one left it: decided, with no history row.
             await db.exec("UPDATE share_reports SET status = 'dismissed', handled_by = $2, handled_at = now() - interval '3 days' WHERE id = $1", [id, staff.subject]);
             const sql = require('fs').readFileSync(require('path').join(__dirname, '..', 'migrations', '0023_report_decisions.sql'), 'utf8');
-            await db.exec(sql);
-            await db.exec(sql);
+            // Replayed as the role that migrates, as at boot: the service's own role may not change the schema.
+            await t.asOwner(async (owner) => { await owner.exec(sql); await owner.exec(sql); });
             const rows = await db.many('SELECT action, decided_by, decided_name, decided_at FROM share_report_decisions WHERE report_id = $1', [id]);
             assert.deepStrictEqual(rows.map((d) => [d.action, d.decided_by, d.decided_name]), [['dismissed', staff.subject, null]], 'one row, once');
             assert.ok(Date.now() - new Date(rows[0].decided_at).getTime() > 2 * 86400000, 'at the time it was decided');
