@@ -110,6 +110,45 @@ const SAME = { origin: 'https://connect.openvibe.website' };
             assert.equal(t.ctx.tunnels.isConnected(made.share.id), false, 'reopening never lets the computer back in');
         });
 
+        await check('a share closed after a report stays closed: its owner cannot make it again until staff overturn the close', async () => {
+            const post = (id, action) => t.get(`/admin/reports/${id}/${action}`, { ...SAME, as: staff, form: {}, method: 'POST' });
+            const cafe = await t.makeShare(sam, { label: 'cafe', port: app.port });
+            const { id } = await t.ctx.shares.report({ host: cafe.share.host, reason: 'phishing' });
+            assert.equal((await post(id, 'close')).status, 303);
+            const again = await t.get('/api/v1/shares', { as: sam, json: { label: 'cafe', port: app.port } });
+            assert.equal(again.status, 409, again.text);
+            assert.equal(again.json().code, 'share.closed_after_report');
+            assert.match((await t.share(cafe.share.host, '/', { headers: { accept: 'text/html' } })).text, /after a report/, 'the address still says why');
+            // Reopened and looked at again: still closed while it is open, then overturned, and the owner may make it again.
+            assert.equal((await post(id, 'reopen')).status, 303);
+            assert.equal((await t.get('/api/v1/shares', { as: sam, json: { label: 'cafe', port: app.port } })).status, 409, 'not while staff look again');
+            assert.equal((await post(id, 'dismiss')).status, 303);
+            const made = await t.get('/api/v1/shares', { as: sam, json: { label: 'cafe', port: app.port } });
+            assert.equal(made.status, 201, made.text);
+            assert.notEqual(made.json().share.id, cafe.share.id);
+            // A share its owner closed is theirs to make again, as before.
+            const own = await t.makeShare(sam, { label: 'own', port: app.port });
+            assert.equal((await t.get(`/api/v1/shares/${own.share.id}`, { as: sam, method: 'DELETE' })).status, 200);
+            assert.equal((await t.get('/api/v1/shares', { as: sam, json: { label: 'own', port: app.port } })).status, 201);
+        });
+
+        await check('a close from a stale queue settles the report it acts on, so it can be reopened and a later dismissal leaves it standing', async () => {
+            const post = (id, action) => t.get(`/admin/reports/${id}/${action}`, { ...SAME, as: staff, form: {}, method: 'POST' });
+            const deli = await t.makeShare(sam, { label: 'deli', port: app.port });
+            const { id } = await t.ctx.shares.report({ host: deli.share.host, reason: 'phishing' });
+            // One member of staff dismisses it; another, on the page loaded before, closes the share.
+            assert.equal((await post(id, 'dismiss')).status, 303);
+            assert.equal((await post(id, 'close')).status, 303);
+            assert.deepStrictEqual([(await t.ctx.shares.get(deli.share.id)).status, (await t.ctx.shares.get(deli.share.id)).closed_reason], ['revoked', 'report']);
+            assert.equal((await t.ctx.s.db.one('SELECT status FROM share_reports WHERE id = $1', [id])).status, 'closed_share', 'the close is on record');
+            assert.ok((await t.get('/admin/reports', { as: staff })).text.includes(`action="/admin/reports/${id}/reopen"`), 'and can be reopened');
+            // Someone reports the closed address again; dismissing that one does not undo the close.
+            const later = await t.ctx.shares.report({ host: deli.share.host, reason: 'other' });
+            assert.equal((await post(later.id, 'dismiss')).status, 303);
+            assert.equal((await t.ctx.shares.get(deli.share.id)).closed_reason, 'report');
+            assert.match((await t.share(deli.share.host, '/', { headers: { accept: 'text/html' } })).text, /after a report/);
+        });
+
         await check('the account goes with the reporter; the report stays', async () => {
             const { TABLES } = require('../server/identity/account-data');
             const map = TABLES.find((x) => x.table === 'share_reports');

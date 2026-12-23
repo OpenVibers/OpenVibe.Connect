@@ -233,9 +233,14 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         if (live.n >= config.shares.perPerson) throw new ShareError(409, 'share.limit', `You have ${live.n} shares open, the most for now. Close one first.`);
         // A host someone else used stays theirs (a revoked share holds its address, so nobody else can serve on links
         // that still point there). The owner may reuse their own.
-        const taken = await db.maybe('SELECT owner_subject, status FROM shares WHERE host = ANY($1::text[]) ORDER BY created_at DESC LIMIT 1', [aliases(host)]);
+        const taken = await db.maybe('SELECT owner_subject, status, closed_reason FROM shares WHERE host = ANY($1::text[]) ORDER BY created_at DESC LIMIT 1', [aliases(host)]);
         if (taken && (taken.status === 'active' || taken.owner_subject !== owner.subject)) {
             throw new ShareError(409, 'share.taken', taken.owner_subject === owner.subject ? 'You already have a share with that name.' : 'That address is taken. Pick another name.');
+        }
+        // A share OpenVibe closed after a report stays closed: its address keeps saying why until staff overturn the
+        // close (every report on it dismissed, which clears closed_reason). Until then the owner cannot serve it again.
+        if (taken && taken.closed_reason === 'report') {
+            throw new ShareError(409, 'share.closed_after_report', 'OpenVibe closed the share at that address after a report. Pick another name, or write to OpenVibe to have the decision looked at again.');
         }
 
         const key = newKey();
@@ -467,7 +472,10 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
             await db.exec(`UPDATE shares SET status = 'revoked', revoked_at = now(), updated_at = now(), closed_reason = 'report',
                                   policy_version = policy_version + 1 WHERE id = $1 AND status = 'active'`, [r.share_id]);
             await closed(r.share_id);
-            await db.exec(`UPDATE share_reports SET status = 'closed_share', handled_by = $2, handled_at = now() WHERE share_id = $1 AND status = 'open'`, [r.share_id, staff.subject]);
+            // The report this close acts on is settled by it too, even if someone dismissed it a moment before (a
+            // stale queue): a close with no report behind it could not be reopened, and a later dismissal would undo it.
+            await db.exec(`UPDATE share_reports SET status = 'closed_share', handled_by = $2, handled_at = now()
+                            WHERE share_id = $1 AND (status = 'open' OR (id = $3 AND status = 'dismissed'))`, [r.share_id, staff.subject, r.id]);
             return { action, share: await get(r.share_id) };
         }
         if (action === 'dismiss') {
