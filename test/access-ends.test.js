@@ -121,9 +121,12 @@ function startLiveApp() {
 
     await check('the share page\'s form does the same: cara taken off loses her open socket', async () => {
         const caraWs = await opened(caraCookie);
-        const r = await t.get(`/shares/${made.share.id}/policy`, { as: alex, form: { mode: 'named', named: 'bob' } });
+        // The form also carries what the share is for (main's #345): one save keeps the note and ends cara's socket.
+        const r = await t.get(`/shares/${made.share.id}/policy`, { as: alex, form: { mode: 'named', named: 'bob', note: 'the desk at home' } });
         assert.strictEqual(r.status, 303, r.text.slice(0, 300));
         assert.ok(await within(caraWs.ended, 1000), 'cara\'s socket ended');
+        const saved = (await t.get(`/api/v1/shares/${made.share.id}`, { as: alex })).json().share;
+        assert.strictEqual(saved.note, 'the desk at home', 'the note typed in the same form was saved');
     });
 
     /** bob's socket reads the share, then waits while `during` runs (a change being saved), then carries on. */

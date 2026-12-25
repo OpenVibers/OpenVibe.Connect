@@ -163,9 +163,9 @@ With a person's OpenVibe token as a Bearer (or the session on connect.openvibe.l
 | Call | What |
 |---|---|
 | `GET /api/v1/shares` | your shares, with `connected` |
-| `POST /api/v1/shares` `{ label, port, mode?, named?, expires_in? }` | make one → `201 { share, key }` (the key is in this answer only); `expires_in` (600 s to 30 days) closes it by itself |
+| `POST /api/v1/shares` `{ label, port, mode?, named?, note?, expires_in? }` | make one → `201 { share, key }` (the key is in this answer only); `expires_in` (600 s to 30 days) closes it by itself |
 | `GET /api/v1/shares/:id` | one share |
-| `PATCH /api/v1/shares/:id` `{ mode?, named?, port?, note?, expires_in? }` | change it; `expires_in: null` keeps it open until you close it |
+| `PATCH /api/v1/shares/:id` `{ mode?, named?, port?, note?, expires_in? }` | change it; `expires_in: null` keeps it open until you close it; `note` (what it is for, one line of at most 200 characters) is read by the people let in, on the waiting page |
 | `DELETE /api/v1/shares/:id` | close it (410 from then on) |
 | `POST /api/v1/shares/:id/key` | a new key → `{ share, key }`; the connected computer is disconnected |
 | `GET /api/v1/shares/:id/visits` | who opened it in the last 7 days |
