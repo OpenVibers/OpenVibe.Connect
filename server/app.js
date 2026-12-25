@@ -107,7 +107,12 @@ async function createApp(opts = {}) {
     // API keys for a share (CON-16 v0): a program passes the gate with one; it opens the share's API, never its pages.
     const apiKeys = createApiKeys(s, { now: s.now });
     const oauth = createOAuth(s, { shares, scheme: config.shares.scheme, now: s.now });
-    const proxy = createProxy({ config, shares, tunnels, gate, apiKeys, oauth, delegatedViewer: sso.delegatedViewer, log, now: s.now, fetchImpl });
+    const valkey = opts.valkey !== undefined ? opts.valkey : (config.valkey.url ? require('openvibe-sdk/valkey').createValkey({ url: config.valkey.url, prefix: config.valkey.prefix, log }) : null);
+    // Share limits counted by every replica together need Valkey; without the switch they stay in this process,
+    // which is right only for a single-process deployment.
+    if (config.shares.sharedLimits && !valkey) throw new Error('CONNECT_SHARED_LIMITS needs VALKEY_URL: shared share limits are counted on Valkey');
+    const limits = require('./edge/share-limits').createShareLimits({ config, valkey, log, now: s.now });
+    const proxy = createProxy({ config, shares, tunnels, gate, apiKeys, oauth, delegatedViewer: sso.delegatedViewer, limits, log, now: s.now, fetchImpl });
 
     const accountData = accountDataLib.create({ db: s.db, log });
     const accountSend = opts.accountSend || (config.oauth.clientSecret
@@ -225,7 +230,6 @@ async function createApp(opts = {}) {
     app.use(ctx.telemetry.middleware());
     app.locals.ctx = ctx;
 
-    const valkey = opts.valkey !== undefined ? opts.valkey : (config.valkey.url ? require('openvibe-sdk/valkey').createValkey({ url: config.valkey.url, prefix: config.valkey.prefix, log }) : null);
     ctx.valkey = valkey;
 
     app.use(contracts.http.middleware());
@@ -268,7 +272,7 @@ async function createApp(opts = {}) {
     // ── Machine endpoints ───────────────────────────────────
     app.get('/api/health', (_req, res) => res.json({ status: 'ok', service: 'openvibe-connect', name: 'OpenVibe Connect', version: VERSION, tunnels: tunnels.status() }));
     release.mount(app, { registry: metrics.registry });
-    const readiness = createServiceReadiness({ s, config, release: release.release, valkey, tunnels });
+    const readiness = createServiceReadiness({ s, config, release: release.release, valkey, tunnels, limits });
     app.get('/api/ready', readiness.handler);
 
     // ── Who is asking (verified offline; refreshed when expired) ──

@@ -52,7 +52,8 @@ identity (Network), the sites Space builds and hosts (Space).
 - **Config/db:** [server/config.js](server/config.js), [server/db.js](server/db.js).
 - **Shares/gate/tunnel:** [server/shares.js](server/shares.js), [server/edge/gate.js](server/edge/gate.js),
   [server/edge/tunnels.js](server/edge/tunnels.js), [server/edge/proxy.js](server/edge/proxy.js),
-  [server/edge/inspector.js](server/edge/inspector.js), [server/edge/frames.js](server/edge/frames.js).
+  [server/edge/inspector.js](server/edge/inspector.js), [server/edge/frames.js](server/edge/frames.js),
+  [server/edge/share-limits.js](server/edge/share-limits.js).
 - **Link:** [server/auth/link-auth.js](server/auth/link-auth.js), [server/machines.js](server/machines.js),
   [server/link-egress.js](server/link-egress.js), [server/http/link-api.js](server/http/link-api.js),
   [server/party-grants.js](server/party-grants.js).
@@ -161,6 +162,13 @@ rules and owner settings. `ov test` runs the same.
 - **100 MB bodies and WebSockets are part of the product**; a proxy change that buffers or caps them
   lower is a regression.
 - **Store a webhook body sealed** and remove it at expiry; a plaintext copy is a bug.
+- **Share limits count in one process by default.** A share's requests per minute and an owner's bytes per
+  day are shared by every replica only with `CONNECT_SHARED_LIMITS=1` (needs `VALKEY_URL`); turn it on before
+  running Connect on more than one process. Every Valkey wait is bounded (250 ms); when Valkey fails, a replica
+  goes on with the same running totals in its own memory (folded into Valkey at its next answer), and
+  `/api/ready` shows `share_limits` failed per counter (requests, bytes) meanwhile, with what Valkey has not
+  confirmed (`unsettled`). A request is counted as "this replica's n-th", never "one more", so a late or resent
+  call counts once and gets the same answer (Valkey keeps which numbers it admitted). Until both counters' own calls have answered (a ping is not enough) it says `unverified`.
 
 ## Documentation
 

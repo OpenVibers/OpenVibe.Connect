@@ -78,6 +78,9 @@ function load(env = process.env) {
             // A share's requests per minute, and the bytes a person's shares may move in a day (both directions).
             perMinute: Math.max(1, int(env.CONNECT_REQUESTS_PER_MINUTE, 1200)),
             bytesPerDay: Math.max(1024 * 1024, int(env.CONNECT_BYTES_PER_DAY, 10 * 1024 * 1024 * 1024)),
+            // Count both limits on Valkey (VALKEY_URL), together for every replica. Off: this process only, which is
+            // right only for a single-process deployment. Turn it on before running Connect on more than one process.
+            sharedLimits: bool(env.CONNECT_SHARED_LIMITS),
         },
         // The tunnel: how often the server pings an idle tunnel (Cloudflare closes a WebSocket idle for 100 s), and
         // how long a client has to say hello.
