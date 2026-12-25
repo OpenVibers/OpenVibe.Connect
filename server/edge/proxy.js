@@ -40,13 +40,13 @@ function privateCache(value) {
 const AUDIT_MAX = 64 * 1024;
 const PRM = '/.well-known/oauth-protected-resource';
 
-function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = null, delegatedViewer = null, log = console, now = () => Date.now(), fetchImpl = globalThis.fetch }) {
+function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = null, delegatedViewer = null, limits = null, log = console, now = () => Date.now(), fetchImpl = globalThis.fetch }) {
     // The last requests through each share, for its owner's page (CON-8 v0; memory only).
     const inspector = require('./inspector').createInspector({ now });
     const domain = config.shares.domains || [config.shares.domain];
     const cache = new Map();          // host → { share, at }
-    const windows = new Map();        // share id → { start, count }
-    const ownerBytes = new Map();     // owner subject → { day, bytes }
+    // A share's requests per minute and its owner's bytes per day: this process only unless CONNECT_SHARED_LIMITS.
+    const shareLimits = limits || require('./share-limits').createShareLimits({ config, log, now });
     let counters = {};                // share id → { requests, bytesIn, bytesOut, visits }
 
     const isShareHost = (host) => Boolean(parseHost(host, domain));
@@ -84,18 +84,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         if (!n) return;
         const c = counter(share.id);
         if (dir === 'in') c.bytesIn += n; else c.bytesOut += n;
-        const d = today();
-        const o = ownerBytes.get(share.owner_subject);
-        if (!o || o.day !== d) ownerBytes.set(share.owner_subject, { day: d, bytes: n });
-        else o.bytes += n;
-    }
-    const overBytes = (share) => { const o = ownerBytes.get(share.owner_subject); return Boolean(o && o.day === today() && o.bytes >= config.shares.bytesPerDay); };
-    function overRate(share) {
-        const t = now();
-        const w = windows.get(share.id);
-        if (!w || t - w.start >= 60_000) { windows.set(share.id, { start: t, count: 1 }); return false; }
-        w.count++;
-        return w.count > config.shares.perMinute;
+        shareLimits.addBytes(share.owner_subject, n);
     }
 
     async function flush() {
@@ -249,8 +238,8 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             sendProblem(req, res, 401, 'sign_in_required', 'Sign in first', 'This share asks every visitor to sign in with OpenVibe.', { json: { sign_in: url }, headers: oauth ? { 'www-authenticate': `Bearer resource_metadata="${resourceMetadata(share)}"` } : {} });
             return null;
         }
-        if (overRate(share)) { visit(share, who, { denied: true }); sendProblem(req, res, 429, 'rate_limited', 'Too many requests', 'This share had too many requests in the last minute. Try again shortly.', { headers: { 'retry-after': '30' } }); return null; }
-        if (overBytes(share)) { visit(share, who, { denied: true }); sendProblem(req, res, 429, 'over_daily_limit', 'Over today\'s limit', 'This account has reached its daily data limit. Its shares open again at midnight UTC.'); return null; }
+        if (await shareLimits.overRate(share)) { visit(share, who, { denied: true }); sendProblem(req, res, 429, 'rate_limited', 'Too many requests', 'This share had too many requests in the last minute. Try again shortly.', { headers: { 'retry-after': '30' } }); return null; }
+        if (await shareLimits.overBytes(share.owner_subject)) { visit(share, who, { denied: true }); sendProblem(req, res, 429, 'over_daily_limit', 'Over today\'s limit', 'This account has reached its daily data limit. Its shares open again at midnight UTC.'); return null; }
         const tunnel = tunnels.get(share.id);
         if (!tunnel && share.offline_site && wantsHtml(req)) {
             // CON-17: the owner named a site for when the computer is off. A bare site address keeps the page asked
@@ -368,6 +357,9 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
 
         const admitted = await admit(req, res, share, url);
         if (!admitted) return;
+        // The visitor may have left while admit waited (the share limits on Valkey, a key or token lookup): its close
+        // has fired already, so nothing would abort a stream opened now and the app would keep it.
+        if (visitorGone(req.socket)) return;
         const { who, tunnel } = admitted;
         visit(share, who);
         const rec = inspector.begin(share.id, { method: req.method, path: url, who });
@@ -468,6 +460,8 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         if (!share) return;
         const admitted = await admit(req, fake, share, String(req.url || '/'));
         if (!admitted) return;
+        // As in handle: a visitor who left during admit gets no stream (its close and end have fired already).
+        if (visitorGone(socket)) { socket.destroy(); return; }
         const { who, tunnel } = admitted;
         visit(share, who);
         const rec = inspector.begin(share.id, { method: req.method, path: String(req.url || '/'), who, ws: true });
@@ -509,7 +503,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         socket.on('close', () => { if (tunnel.streams.has(id)) tunnel.abort(id, 'visitor_gone'); });
     }
 
-    function stop() { clearInterval(flusher); return flush(); }
+    function stop() { clearInterval(flusher); return Promise.all([flush(), shareLimits.stop()]); }
 
     /** The grant refused someone: counted on the share page as "turned away". */
     function denied(share, who) { visit(share, who, { denied: true }); }
@@ -597,8 +591,11 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         });
     }
 
-    return { handle, upgrade, isShareHost, flush, forget, denied, stop, responseHeaders, forwardHeaders, deliverHook, fetchThrough, inspector };
+    return { handle, upgrade, isShareHost, flush, forget, denied, stop, responseHeaders, forwardHeaders, deliverHook, fetchThrough, inspector, limits: shareLimits };
 }
+
+/** The visitor's connection closed, or it sent its end (an upgrade's socket stays half open after that). */
+function visitorGone(socket) { return Boolean(!socket || socket.destroyed || socket.readableEnded); }
 
 /** Write an HTTP answer straight to an upgrade's socket (the gate's 302/401/404/502 before any tunnel opens). */
 function rawResponder(socket) {
