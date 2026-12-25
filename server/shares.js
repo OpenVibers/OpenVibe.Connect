@@ -50,6 +50,14 @@ const SIGNIN_NOT_YET = '"Anyone signed in" opens with the abuse check. For now, 
 const isStaff = (owner) => Boolean(owner && owner.role === 'admin');
 // A Space site's name: one DNS label with single hyphens, so never a share's "--" host (OpenVibe.Space's NAME_RE).
 const SITE_LABEL_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,62}$/;
+// What a share is for, in the owner's words (the Link family 12-05: an address alone said nothing): one line of at most
+// 200 characters, its spaces and line breaks folded; empty clears it. The owner and the people let in see it, nobody else.
+function purpose(value) {
+    if (!value) return null; // null, '', false, 0: no note, as an API client could always clear it
+    const text = String(value).replace(/\s+/g, ' ').trim().slice(0, 200).trim();
+    return text || null;
+}
+
 const OFFLINE_SITE_HELP = 'The fallback is one of your OpenVibe.Space sites: https://<name>.openvibe.website, optionally with a path.';
 
 /**
@@ -168,6 +176,9 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
             // Served by one of the owner's computers, as OpenVibe Link (CON-4): its Network node principal and name.
             node: row.node_id ? { id: row.node_id, name: row.node_name || 'A computer' } : null,
             note: row.note || null,
+            // The people let in read it (the waiting page) only once it was saved where that is said: a note saved
+            // before it was shown to anyone but its owner stays the owner's (migrations/0023_share_note_shown.sql).
+            note_shown: Boolean(row.note && row.note_shown),
             created_at: iso(row.created_at),
             updated_at: iso(row.updated_at),
             revoked_at: iso(row.revoked_at),
@@ -226,7 +237,7 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         const bound = mode === 'named' ? await bindRecipients(named) : {};
         const host = hostFor(label, owner.username, domain);
         if (!host) throw new ShareError(422, 'share.name_too_long', 'That name and your username make an address longer than 63 characters. Pick a shorter name.');
-        const note = input.note ? String(input.note).slice(0, 200) : null;
+        const note = purpose(input.note);
         const ttl = expiresIn(input.expires_in);
 
         const live = await db.one("SELECT count(*)::int AS n FROM shares WHERE owner_subject = $1 AND status = 'active' AND NOT link_preview", [owner.subject]);
@@ -242,9 +253,9 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         const id = s.newId('shr');
         try {
             await db.exec(
-                `INSERT INTO shares (id, owner_subject, owner_username, label, host, local_port, mode, named, key_prefix, key_hash, note, expires_at, named_subjects)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, CASE WHEN $12::int IS NULL THEN NULL ELSE now() + make_interval(secs => $12::int) END, $13::jsonb)`,
-                [id, owner.subject, String(owner.username).slice(0, 64), label, host, port, mode, JSON.stringify(named), key.slice(0, 10), sha256(key), note, ttl, JSON.stringify(bound)],
+                `INSERT INTO shares (id, owner_subject, owner_username, label, host, local_port, mode, named, key_prefix, key_hash, note, expires_at, named_subjects, note_shown)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, CASE WHEN $12::int IS NULL THEN NULL ELSE now() + make_interval(secs => $12::int) END, $13::jsonb, $14)`,
+                [id, owner.subject, String(owner.username).slice(0, 64), label, host, port, mode, JSON.stringify(named), key.slice(0, 10), sha256(key), note, ttl, JSON.stringify(bound), note !== null],
             );
         } catch (err) {
             if (err && err.code === '23505') throw new ShareError(409, 'share.taken', 'That address is taken. Pick another name.');
@@ -269,9 +280,13 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         const previous = share[BINDINGS];
         const bound = mode !== 'named' ? {} : input.named === undefined && share.mode === 'named'
             ? previous : await bindRecipients(named, previous);
-        const port = input.port === undefined ? share.local_port : Number(input.port);
-        if (!Number.isInteger(port) || port < 1 || port > 65535) throw new ShareError(422, 'share.invalid_port', 'The port is a number from 1 to 65535.');
-        const note = input.note === undefined ? share.note : (input.note ? String(input.note).slice(0, 200) : null);
+        // port and note: undefined keeps the column as it is when the row is written, so an edit that leaves one out never
+        // puts back the copy read above over one saved meanwhile (the version only moves when who may open it changes).
+        const keepPort = input.port === undefined;
+        const port = keepPort ? null : Number(input.port);
+        if (!keepPort && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new ShareError(422, 'share.invalid_port', 'The port is a number from 1 to 65535.');
+        const keepNote = input.note === undefined;
+        const note = keepNote ? null : purpose(input.note);
         const policyChanged = mode !== share.mode || JSON.stringify(named) !== JSON.stringify(share.named) || !sameBindings(bound, previous);
         // offline_site: undefined keeps it; '' / null clears it (not a policy change: nobody is signed out).
         const keepOffline = input.offline_site === undefined;
@@ -280,12 +295,12 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         const keepExpiry = input.expires_in === undefined || input.expires_in === 'keep';
         const ttl = keepExpiry ? null : expiresIn(input.expires_in);
         const changed = await db.exec(
-            `UPDATE shares SET mode = $2, named = $3::jsonb, local_port = $4, note = $5, updated_at = now(),
+            `UPDATE shares SET mode = $2, named = $3::jsonb, local_port = CASE WHEN $14::boolean THEN local_port ELSE $4::int END, note = CASE WHEN $13::boolean THEN note ELSE $5 END, note_shown = CASE WHEN $13::boolean THEN note_shown ELSE true END, updated_at = now(),
                     policy_version = policy_version + $6,
                     expires_at = CASE WHEN $7::boolean THEN expires_at WHEN $8::int IS NULL THEN NULL ELSE now() + make_interval(secs => $8::int) END,
                     offline_site = CASE WHEN $9::boolean THEN offline_site ELSE $10 END, named_subjects = $11::jsonb
               WHERE id = $1 AND policy_version = $12 AND status = 'active'`,
-            [share.id, mode, JSON.stringify(named), port, note, policyChanged ? 1 : 0, keepExpiry, ttl, keepOffline, offline, JSON.stringify(bound), share.policy_version],
+            [share.id, mode, JSON.stringify(named), port, note, policyChanged ? 1 : 0, keepExpiry, ttl, keepOffline, offline, JSON.stringify(bound), share.policy_version, keepNote, keepPort],
         );
         if (!changed) throw new ShareError(409, 'share.policy_changed', 'This policy changed. Reload it and try again.');
         return get(share.id);

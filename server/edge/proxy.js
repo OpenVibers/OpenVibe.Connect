@@ -162,7 +162,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
     }
 
     // ── Pages the gate answers itself (self-contained: a share host loads nothing from anywhere else) ──
-    function sendPage(res, status, title, text, { link = null, headers = {}, refresh = 0, note = '', report = '', notify = '' } = {}) {
+    function sendPage(res, status, title, text, { link = null, headers = {}, refresh = 0, note = '', report = '', notify = '', purpose = '' } = {}) {
         if (res.headersSent) { res.destroy(); return; }
         res.writeHead(status, {
             'content-type': 'text/html; charset=utf-8',
@@ -174,7 +174,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             'referrer-policy': 'no-referrer',
             ...headers,
         });
-        res.end(page(title, text, link, { refresh, note, report, notify }));
+        res.end(page(title, text, link, { refresh, note, report, notify, purpose }));
     }
     /** Does a response's head say it is a web page (HTML or XHTML)? `headers` is [[name, value]] or an object. */
     function isHtml(headers) {
@@ -191,8 +191,8 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         return undefined;
     }
 
-    /** The share, the person and the tunnel for a request, or an answer already sent. */
-    async function admit(req, res, share, parsedPath) {
+    /** The share, the person and the tunnel for a request, or an answer already sent. `upgrade`: a WebSocket handshake. */
+    async function admit(req, res, share, parsedPath, { upgrade: handshake = false } = {}) {
         if (share.link_egress) {
             if (!await require('../link-egress').createEgressAuth({ config, fetchImpl }).open(share, req)) {
                 sendProblem(req, res, 403, 'egress.refused', 'Connection refused', 'This session cannot use that computer.');
@@ -208,6 +208,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         // An API key (CON-16) passes without signing in; a wrong or revoked one is refused, never sent to sign in.
         const bearer = /^Bearer\s+(ovsk_\S+)$/i.exec(String(req.headers.authorization || ''));
         let who = null;
+        let person = false; // let in by the gate's own cookie: a person in a browser page, not a program or a WebSocket
         if (bearer && apiKeys) {
             const key = await apiKeys.check(share, bearer[1]);
             if (!key) { sendProblem(req, res, 401, 'bad_key', 'That key does not open this share', 'The API key is wrong, revoked, or for another share.', { json: { error: 'bad_key' } }); return null; }
@@ -230,6 +231,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         } else {
             const { ours } = gate.splitCookies(req.headers.cookie);
             who = ours ? gate.verify(ours, share) : null;
+            person = Boolean(who) && !handshake;
         }
         if (!who) {
             const url = grantUrl(share, parsedPath);
@@ -256,7 +258,11 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             // Keep-online, v0 (CON-17): a browser waits on this page, asking again every 10 seconds, and lands on the app
             // the moment its computer is back; when it was last connected says how long the wait may be.
             const last = share.last_connected_at ? ` It was last connected ${ago(share.last_connected_at, now())}.` : '';
+            // What it is for, in its owner's words, on the web page only and only for a person the gate let in: never in
+            // the JSON a program (API key, MCP sign-in, delegated token) or a WebSocket gets; and never a note saved
+            // before it was shown to anyone but its owner (note_shown, migrations/0023_share_note_shown.sql).
             sendProblem(req, res, 503, 'offline', 'The computer is not connected', `Nothing is connected to ${share.host} right now.${last} If it is yours, start ov-connect on your computer.`, {
+                purpose: person && share.note && share.note_shown ? share.note : '',
                 link: { href: `${config.baseUrl}/shares/${share.id}`, text: 'Open the share page' }, headers: { 'retry-after': '10' },
                 refresh: 10, note: 'This page asks again every 10 seconds and opens the app as soon as the computer is back.',
                 notify: who && who.subject ? '/__ovc/notify' : '',
@@ -323,7 +329,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
 
         if (path === '/__ovc/callback') {
             const q = new URL(url, 'http://x').searchParams;
-            const v = gate.redeemCode(q.get('code'), share.id, share.host);
+            const v = gate.redeemCode(q.get('code'), share.id, share.host, share.policy_version);
             if (!v) return sendPage(res, 400, 'That link ran out', 'Sign-in links work once, for a minute.', { link: { href: grantUrl(share, q.get('next') || '/'), text: 'Try again' } });
             const cookie = gate.sign({ shareId: share.id, subject: v.subject, username: v.username, policyVersion: share.policy_version, host: share.host });
             res.writeHead(303, { location: gate.safeNext(q.get('next')), 'set-cookie': gate.cookieHeader(cookie), 'cache-control': 'no-store', 'cloudflare-cdn-cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
@@ -458,7 +464,8 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         const fake = rawResponder(socket);
         const share = await resolve(req, fake);
         if (!share) return;
-        const admitted = await admit(req, fake, share, String(req.url || '/'));
+        // A refused handshake may still get the gate's page (an HTML Accept), but never what the share is for.
+        const admitted = await admit(req, fake, share, String(req.url || '/'), { upgrade: true });
         if (!admitted) return;
         // As in handle: a visitor who left during admit gets no stream (its close and end have fired already).
         if (visitorGone(socket)) { socket.destroy(); return; }
@@ -635,17 +642,17 @@ function ago(iso, nowMs = Date.now()) {
  * The gate's own page: plain, readable in both themes, no outside resources. `refresh` (seconds) asks again by itself:
  * a meta refresh, so it works under the page's no-script CSP.
  */
-function page(title, text, link, { refresh = 0, note = '', report = '', notify = '' } = {}) {
+function page(title, text, link, { refresh = 0, note = '', report = '', notify = '', purpose = '' } = {}) {
     return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 ${refresh ? `<meta http-equiv="refresh" content="${Number(refresh) | 0}">` : ''}<meta name="robots" content="noindex"><title>${escapeHtml(title)} · OpenVibe Connect</title>
 <style>:root{color-scheme:light dark;--bg:#f6f7fb;--fg:#141824;--muted:#5b6275;--card:#fff;--line:#dfe3ee;--accent:#4B53C2}
 @media (prefers-color-scheme:dark){:root{--bg:#0d131d;--fg:#e8ecf5;--muted:#9aa3b8;--card:#141c2a;--line:#253047;--accent:#8EA0FF}}
 body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:24px max(16px,env(safe-area-inset-left))}
-main{max-width:30rem;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px}
-h1{font-size:1.35rem;margin:0 0 .5rem;text-wrap:balance}p{margin:0 0 1rem;color:var(--muted)}
+main{max-width:30rem;min-width:0;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px}
+h1{font-size:1.35rem;margin:0 0 .5rem;text-wrap:balance;overflow-wrap:anywhere}p{margin:0 0 1rem;color:var(--muted);overflow-wrap:anywhere}.for{color:var(--fg)}
 a{display:inline-block;color:var(--accent);font-weight:600;text-decoration:none;padding:10px 0;min-height:24px}a:hover{text-decoration:underline}
 .mark{font-size:.8rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin-bottom:12px}.note{font-size:.9rem;padding:10px 12px;border-radius:10px;border:1px solid var(--line)}form{margin:0 0 1rem}button{font:inherit;font-weight:600;padding:10px 16px;min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--accent);color:#fff;cursor:pointer}.report{margin:0;font-size:.85rem}.report a{font-weight:500;color:var(--muted)}</style></head>
-<body><main><div class="mark">OpenVibe Connect</div><h1>${escapeHtml(title)}</h1><p>${escapeHtml(text)}</p>${note ? `<p class="note">${escapeHtml(note)}</p>` : ''}${notify ? `<form method="post" action="${escapeHtml(notify)}"><button type="submit">Tell me when it is back</button></form>` : ''}${link ? `<a href="${escapeHtml(link.href)}">${escapeHtml(link.text)}</a>` : ''}${report ? `<p class="report"><a href="${escapeHtml(report)}">Report this share</a></p>` : ''}</main></body></html>`;
+<body><main><div class="mark">OpenVibe Connect</div><h1>${escapeHtml(title)}</h1>${purpose ? `<p class="for">What it is for: “${escapeHtml(purpose)}”</p>` : ''}<p>${escapeHtml(text)}</p>${note ? `<p class="note">${escapeHtml(note)}</p>` : ''}${notify ? `<form method="post" action="${escapeHtml(notify)}"><button type="submit">Tell me when it is back</button></form>` : ''}${link ? `<a href="${escapeHtml(link.href)}">${escapeHtml(link.text)}</a>` : ''}${report ? `<p class="report"><a href="${escapeHtml(report)}">Report this share</a></p>` : ''}</main></body></html>`;
 }
 
 module.exports = { createProxy, page, rawResponder };
