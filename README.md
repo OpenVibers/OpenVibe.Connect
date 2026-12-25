@@ -221,7 +221,7 @@ Environment: `.env.example`. Production: `/etc/openvibe/connect.env`, unit `open
 AGPL-3.0-only. The client (`public/ov-connect.js`) is part of this repository under the same license.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.495.0
+- openvibe-contracts: v0.496.0
 - openvibe-sdk: v0.246.0
 - openvibe-shared: v4.515.0
 <!-- versions:end -->
