@@ -2,7 +2,7 @@
 // The abuse gate, v0 (CON-9): anyone reports a share by its address (from this site only, five an hour per address,
 // no address stored); staff read the open reports and close a share, which disconnects its computer and makes the
 // address say it was closed after a report; a report can be dismissed. Nobody else sees the queue. A reporter's
-// account goes with them on erasure, and the report stays.
+// account goes with them on erasure, and the report stays. Staff reopen a decision when someone writes in (plan 111).
 //   node test/reports.test.js
 const assert = require('assert');
 const { boot, startLocalApp } = require('./helpers/boot');
@@ -68,6 +68,134 @@ const SAME = { origin: 'https://connect.openvibe.website' };
             assert.equal(page.status, 410);
             assert.match(page.text, /closed shop--sam-rpt\.openvibe\.website after a report|after a report/);
             assert.match((await t.get('/admin/reports', { as: staff })).text, /No open reports\./);
+        });
+
+        await check('staff reopen a decision from the queue; a reopened close is overturned only when every report on it is dismissed', async () => {
+            const post = (id, action, opts = {}) => t.get(`/admin/reports/${id}/${action}`, { ...SAME, as: staff, form: {}, method: 'POST', ...opts });
+            const states = async () => (await t.ctx.s.db.many('SELECT status FROM share_reports WHERE share_id = $1 ORDER BY created_at', [made.share.id])).map((r) => r.status);
+            const shareRow = async () => (await t.get(`/api/v1/shares/${made.share.id}`, { as: sam })).json().share;
+            const q = await t.get('/admin/reports', { as: staff });
+            assert.match(q.text, /Decided lately/);
+            assert.ok(q.text.includes(`action="/admin/reports/${ids[0]}/reopen"`) && q.text.includes(`action="/admin/reports/${ids[1]}/reopen"`));
+            assert.match(q.text, /Share closed/);
+            assert.match(q.text, /Dismissed/);
+            assert.equal((await post(ids[1], 'reopen', { as: rita })).status, 404, 'not staff');
+            assert.equal((await post(ids[1], 'reopen', { origin: 'https://evil.example' })).status, 403, 'not from this site');
+            assert.deepStrictEqual(await states(), ['closed_share', 'dismissed'], 'nothing changed yet');
+
+            const back = await post(ids[1], 'reopen');
+            assert.equal(back.status, 303);
+            assert.match(back.headers.get('location'), /done=reopen/);
+            assert.deepStrictEqual(await states(), ['closed_share', 'open']);
+            assert.equal((await post(ids[1], 'reopen')).status, 409, 'open already');
+            // Dismissing it again leaves the close standing.
+            await post(ids[1], 'dismiss');
+            assert.deepStrictEqual([(await shareRow()).status, (await shareRow()).closed_reason], ['revoked', 'report']);
+
+            assert.equal((await post(ids[0], 'reopen')).status, 303);
+            assert.deepStrictEqual(await states(), ['open', 'dismissed']);
+            const queue = await t.get('/admin/reports?done=reopen', { as: staff });
+            assert.match(queue.text, /Reopened\. It is back in the list\./);
+            assert.ok(queue.text.includes(`action="/admin/reports/${ids[0]}/close"`) && /Keep it closed/.test(queue.text), 'staff can uphold it');
+            let row = await shareRow();
+            assert.deepStrictEqual([row.status, row.closed_reason], ['revoked', 'report'], 'still closed, and says why, while staff look again');
+            assert.match((await t.share(made.share.host, '/', { headers: { accept: 'text/html' } })).text, /after a report/);
+
+            assert.equal((await post(ids[0], 'dismiss')).status, 303);
+            row = await shareRow();
+            assert.deepStrictEqual([row.status, row.closed_reason], ['revoked', null], 'overturned: closed, no longer blamed on a report');
+            const page = await t.share(made.share.host, '/', { headers: { accept: 'text/html' } });
+            assert.equal(page.status, 410);
+            assert.doesNotMatch(page.text, /after a report/);
+            assert.equal(t.ctx.tunnels.isConnected(made.share.id), false, 'reopening never lets the computer back in');
+        });
+
+        await check('a share closed after a report stays closed: its owner cannot make it again until staff overturn the close', async () => {
+            const post = (id, action) => t.get(`/admin/reports/${id}/${action}`, { ...SAME, as: staff, form: {}, method: 'POST' });
+            const cafe = await t.makeShare(sam, { label: 'cafe', port: app.port });
+            const { id } = await t.ctx.shares.report({ host: cafe.share.host, reason: 'phishing' });
+            assert.equal((await post(id, 'close')).status, 303);
+            const again = await t.get('/api/v1/shares', { as: sam, json: { label: 'cafe', port: app.port } });
+            assert.equal(again.status, 409, again.text);
+            assert.equal(again.json().code, 'share.closed_after_report');
+            assert.match((await t.share(cafe.share.host, '/', { headers: { accept: 'text/html' } })).text, /after a report/, 'the address still says why');
+            // Reopened and looked at again: still closed while it is open, then overturned, and the owner may make it again.
+            assert.equal((await post(id, 'reopen')).status, 303);
+            assert.equal((await t.get('/api/v1/shares', { as: sam, json: { label: 'cafe', port: app.port } })).status, 409, 'not while staff look again');
+            assert.equal((await post(id, 'dismiss')).status, 303);
+            const made = await t.get('/api/v1/shares', { as: sam, json: { label: 'cafe', port: app.port } });
+            assert.equal(made.status, 201, made.text);
+            assert.notEqual(made.json().share.id, cafe.share.id);
+            // A share its owner closed is theirs to make again, as before.
+            const own = await t.makeShare(sam, { label: 'own', port: app.port });
+            assert.equal((await t.get(`/api/v1/shares/${own.share.id}`, { as: sam, method: 'DELETE' })).status, 200);
+            assert.equal((await t.get('/api/v1/shares', { as: sam, json: { label: 'own', port: app.port } })).status, 201);
+        });
+
+        await check('a close from a stale queue settles the report it acts on, so it can be reopened and a later dismissal leaves it standing', async () => {
+            const post = (id, action) => t.get(`/admin/reports/${id}/${action}`, { ...SAME, as: staff, form: {}, method: 'POST' });
+            const deli = await t.makeShare(sam, { label: 'deli', port: app.port });
+            const { id } = await t.ctx.shares.report({ host: deli.share.host, reason: 'phishing' });
+            // One member of staff dismisses it; another, on the page loaded before, closes the share.
+            assert.equal((await post(id, 'dismiss')).status, 303);
+            assert.equal((await post(id, 'close')).status, 303);
+            assert.deepStrictEqual([(await t.ctx.shares.get(deli.share.id)).status, (await t.ctx.shares.get(deli.share.id)).closed_reason], ['revoked', 'report']);
+            assert.equal((await t.ctx.s.db.one('SELECT status FROM share_reports WHERE id = $1', [id])).status, 'closed_share', 'the close is on record');
+            assert.ok((await t.get('/admin/reports', { as: staff })).text.includes(`action="/admin/reports/${id}/reopen"`), 'and can be reopened');
+            // Someone reports the closed address again; dismissing that one does not undo the close.
+            const later = await t.ctx.shares.report({ host: deli.share.host, reason: 'other' });
+            assert.equal((await post(later.id, 'dismiss')).status, 303);
+            assert.equal((await t.ctx.shares.get(deli.share.id)).closed_reason, 'report');
+            assert.match((await t.share(deli.share.host, '/', { headers: { accept: 'text/html' } })).text, /after a report/);
+        });
+
+        await check('an overturned close looked at again can be upheld: the close then stands, and a stale "Keep it closed" is not lost', async () => {
+            const post = (id, action, opts = {}) => t.get(`/admin/reports/${id}/${action}`, { ...SAME, as: staff, form: {}, method: 'POST', ...opts });
+            const bar = await t.makeShare(sam, { label: 'bar', port: app.port });
+            const { id } = await t.ctx.shares.report({ host: bar.share.host, reason: 'phishing' });
+            const reason = async () => (await t.ctx.shares.get(bar.share.id)).closed_reason;
+            const remake = () => t.get('/api/v1/shares', { as: sam, json: { label: 'bar', port: app.port } });
+            assert.equal((await post(id, 'close')).status, 303);
+            assert.equal((await post(id, 'reopen')).status, 303);
+            // Signed out, nothing moves: the sign-in page, and the report stays where it is.
+            const out = await t.get(`/admin/reports/${id}/dismiss`, { ...SAME, form: {}, method: 'POST' });
+            assert.equal(out.status, 303);
+            assert.doesNotMatch(out.headers.get('location'), /done=/);
+            assert.equal((await t.ctx.s.db.one('SELECT status FROM share_reports WHERE id = $1', [id])).status, 'open');
+            // A page loaded while it was open: one member of staff dismisses it (overturned), another keeps it closed.
+            assert.equal((await post(id, 'dismiss')).status, 303);
+            assert.equal(await reason(), null);
+            assert.equal((await post(id, 'close')).status, 303);
+            assert.equal((await t.ctx.s.db.one('SELECT status FROM share_reports WHERE id = $1', [id])).status, 'closed_share');
+            assert.equal(await reason(), 'report', 'the close on record is the close in force');
+            assert.equal((await remake()).status, 409, 'its owner cannot make it again');
+            assert.match((await t.share(bar.share.host, '/', { headers: { accept: 'text/html' } })).text, /after a report/, 'the address says why again');
+            // Overturned, then someone writes in again: the reopened report can be upheld from the queue.
+            assert.equal((await post(id, 'reopen')).status, 303);
+            assert.equal((await post(id, 'dismiss')).status, 303);
+            assert.equal(await reason(), null);
+            assert.equal((await post(id, 'reopen')).status, 303);
+            const queue = (await t.get('/admin/reports', { as: staff })).text;
+            assert.ok(queue.includes(`action="/admin/reports/${id}/close"`), 'staff can keep it closed');
+            assert.equal((await post(id, 'close')).status, 303);
+            assert.equal(await reason(), 'report');
+            assert.equal((await remake()).status, 409);
+        });
+
+        await check('a decided row wraps on a phone: every part of its head may break, a 60-letter username too', async () => {
+            const css = require('fs').readFileSync(require('path').join(__dirname, '..', 'public', 'css', 'connect.css'), 'utf8');
+            const wraps = (tag) => [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)]
+                .some(([, sel, body]) => sel.split(',').map((x) => x.trim()).includes(`.cn-report-head ${tag}`) && /overflow-wrap:\s*anywhere/.test(body));
+            const handle = 'u'.repeat(60);
+            const html = require('../server/views').reportsAdmin({
+                reports: [{ id: 'rpt_a', host: `a--${handle}.openvibe.link`, owner_username: handle, mode: 'owner', share_status: 'revoked', reason: 'phishing', created_at: new Date() }],
+                decided: [{ id: 'rpt_b', host: `a--${handle}.openvibe.link`, owner_username: handle, status: 'closed_share', reason: 'phishing', handled_at: new Date() }],
+            });
+            const heads = [...html.matchAll(/<div class="cn-report-head">([\s\S]*?)<\/div>/g)].map((m) => m[1]);
+            assert.equal(heads.length, 2);
+            for (const head of heads) {
+                for (const [, tag] of head.matchAll(/<([a-z]+)[\s>]/g)) assert.ok(wraps(tag), `.cn-report-head ${tag} wraps`);
+            }
         });
 
         await check('the account goes with the reporter; the report stays', async () => {

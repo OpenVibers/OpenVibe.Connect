@@ -210,6 +210,11 @@
 .cn-report-head span, .cn-report p { color: var(--ovk-muted); font-size: 14px; margin: 0; }
 .cn-report blockquote { margin: 0; padding: 8px 12px; border-left: 3px solid var(--ovk-line); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
 .cn-report-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+/* The last decisions, each with Reopen (plan 111). */
+.cn-decided { display: grid; gap: 10px; min-width: 0; }
+.cn-decided h2 { margin: 0; }
+.cn-decided > p { margin: 0; color: var(--ovk-muted); }
+.cn-report-head b, .cn-report-head span { overflow-wrap: anywhere; min-width: 0; }
 .cn-field textarea { box-sizing: border-box; width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--ovk-line); background: var(--ovk-input); color: var(--ovk-text); font: inherit; font-size: 16px; resize: vertical; }
 /* Design rule 201 (the owner, 11-14): a page starts within 12 px of the bar, 8 px on a phone. */
 @media (max-width: 640px) { .cn-page { padding-top: 8px; } }
