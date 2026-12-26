@@ -93,7 +93,8 @@ Public shares (no sign-in) come once the abuse check and openvibe.link's entry i
 Anyone can report a share at [/report](https://connect.openvibe.link/report) (CON-9 v0): its address, what is
 wrong and what they saw. OpenVibe staff read the open reports at `/admin/reports` and can close a share; its computer
 is disconnected and its address then says it was closed after a report. A report keeps the reporter's account only
-when they were signed in, never an address.
+when they were signed in, never an address. Each report keeps the story of its decisions: who on staff closed the
+share, dismissed it or reopened it, and when (`share_report_decisions`), and the queue shows it beside the report.
 
 Connect also checks each share itself, once a day, a little after its computer connects (CON-9, the signed probe). It
 reads the share's front page through the tunnel with an `x-openvibe-probe: t=<unix>,v1=<hmac>` header, so your app can
