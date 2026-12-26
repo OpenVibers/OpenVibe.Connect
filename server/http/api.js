@@ -75,7 +75,7 @@ function createApi(ctx) {
         if (!share) return undefined;
         const b = req.body || {};
         const updated = await shares.setPolicy(owner(req), share.id, { mode: b.mode, named: b.named, confirm_named: b.confirm_named, port: b.port, note: b.note, expires_in: b.expires_in, offline_site: b.offline_site });
-        proxy.forget(updated.host);
+        proxy.policyChanged(updated);
         return res.json({ share: shape(updated) });
     }));
 

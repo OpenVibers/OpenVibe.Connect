@@ -88,7 +88,8 @@ sleeps misses nothing (CON-15, ADR-057 decision 7):
 | `signin` | anyone signed in to OpenVibe (OpenVibe staff only until the abuse check is in, as with Space's public publishing) |
 
 Public shares (no sign-in) come once the abuse check and openvibe.link's entry in the Public Suffix List are in
-(ADR-057, CON-9 and CON-21). Changing who can open a share signs everyone out of it.
+(ADR-057, CON-9 and CON-21). Changing who can open a share signs everyone out of it, and a person taken off loses
+what they have open through it at once: an event stream, a download or a WebSocket ends there and then.
 
 Anyone can report a share at [/report](https://connect.openvibe.link/report) (CON-9 v0): its address, what is
 wrong and what they saw. OpenVibe staff read the open reports at `/admin/reports` and can close a share; its computer

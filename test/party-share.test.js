@@ -53,6 +53,21 @@ const sign = (body) => {
         assert.ok(t.ctx.gate.verify(String(entered.headers['set-cookie']).split(';')[0].split('=')[1], stored));
     });
 
+    await check('a member taken off the party is told to the edge, so what they have open ends (plan 287)', async () => {
+        const told = [];
+        const real = t.ctx.proxy.policyChanged;
+        t.ctx.proxy.policyChanged = (s) => { told.push(s); return real(s); };
+        try {
+            const before = await t.ctx.shares.get(share.id);
+            const synced = await t.get(`/api/v1/link/shares/${share.id}/party-members`, { method: 'PUT', bearer: t.network.linkToken(desk), json: { members: ['alex'] } });
+            assert.strictEqual(synced.status, 200, synced.text);
+            assert.strictEqual(told.length, 1, 'the party-members route tells the edge');
+            assert.strictEqual(told[0].id, share.id);
+            assert.strictEqual(told[0].policy_version, before.policy_version + 1, 'with the share as the change left it');
+            assert.strictEqual(t.ctx.shares.allows(told[0], { subject: bob.subject }), false, 'bob is no longer in it');
+        } finally { t.ctx.proxy.policyChanged = real; }
+    });
+
     await check('the party machine closes its share', async () => {
         const closed = await t.get(`/api/v1/link/shares/${share.id}/party`, { method: 'DELETE', bearer: t.network.linkToken(desk) });
         assert.strictEqual(closed.status, 200, closed.text);
