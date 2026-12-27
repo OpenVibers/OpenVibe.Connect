@@ -360,7 +360,7 @@ function oauthConsent({ client, share, viewer, fields, ownerLabel }) {
     let to = '';
     try { to = new URL(fields.redirect_uri).host; } catch { /* checked before */ }
     return `<div class="cn-wrap cn-page cn-narrow"><header class="cn-head"><h1>Let ${esc(client.name)} use ${esc(share.host)}?</h1>
-<p><b>${esc(client.name)}</b> asks to use <b>${esc(share.host)}</b> as ${viewer.username ? `@${esc(viewer.username)}` : 'you'}. ${ownerLabel ? `Shared by ${esc(ownerLabel)}.` : "The owner's name is unavailable."} You’ll return to <code>${esc(to)}</code>.</p></header>
+<p><b>${esc(client.name)}</b> asks to use <b>${esc(share.host)}</b> as ${viewer.username ? `@${esc(viewer.display_name || viewer.username)}` : 'you'}. ${ownerLabel ? `Shared by ${esc(ownerLabel)}.` : "The owner's name is unavailable."} You’ll return to <code>${esc(to)}</code>.</p></header>
 <ul class="cn-fine">
 <li>It can use what this share answers, as you would. Nothing else of your OpenVibe account.</li>
 <li>It stays signed in until the share changes who it lets in, its owner signs it out, or 30 days pass unused.</li>
