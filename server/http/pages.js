@@ -301,8 +301,11 @@ function createPageRoutes(ctx) {
     r.get('/admin/reports', async (req, res) => {
         if (!staffOnly(req, res)) return undefined;
         res.set('Cache-Control', 'private, no-store');
-        const notice = req.query.done === 'close' ? 'The share is closed.' : req.query.done === 'dismiss' ? 'Dismissed.' : null;
-        return page(req, res, { title: 'Reports', body: views.reportsAdmin({ reports: await shares.openReports(), reasons: REPORT_REASONS, notice }) });
+        const notice = { close: 'The share is closed.', dismiss: 'Dismissed.', reopen: 'Reopened. It is back in the list.' }[req.query.done] || null;
+        const [reports, decided] = [await shares.openReports(), await shares.decidedReports()];
+        // Each report's decisions so far (plan 111): a reopened one shows who decided it before, and when.
+        const history = await shares.reportHistory([...reports, ...decided].map((x) => x.id));
+        return page(req, res, { title: 'Reports', body: views.reportsAdmin({ reports, decided, history, reasons: REPORT_REASONS, notice }) });
     });
     r.post('/admin/reports/:id/:action', async (req, res) => {
         if (!staffOnly(req, res)) return undefined;
@@ -314,6 +317,8 @@ function createPageRoutes(ctx) {
                 proxy.forget(out.share.host);
                 proxy.inspector.forget(out.share.id);
             }
+            // A dismissal can overturn a close: the address forgets "closed after a report" now, not after its cache.
+            if (out.action === 'dismiss' && out.share) proxy.forget(out.share.host);
             return res.redirect(303, `/admin/reports?done=${encodeURIComponent(out.action)}`);
         } catch (err) {
             if (!(err instanceof ShareError)) throw err;

@@ -47,6 +47,8 @@ const REPORT_REASONS = {
 };
 const SIGNIN_NOT_YET = '"Anyone signed in" opens with the abuse check. For now, name the people who may open it.';
 
+/** What a staff decision on a report can be (share_report_decisions.action). */
+const DECISIONS = new Set(['closed_share', 'dismissed', 'reopened']);
 const isStaff = (owner) => Boolean(owner && owner.role === 'admin');
 // A Space site's name: one DNS label with single hyphens, so never a share's "--" host (OpenVibe.Space's NAME_RE).
 const SITE_LABEL_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,62}$/;
@@ -244,9 +246,14 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         if (live.n >= config.shares.perPerson) throw new ShareError(409, 'share.limit', `You have ${live.n} shares open, the most for now. Close one first.`);
         // A host someone else used stays theirs (a revoked share holds its address, so nobody else can serve on links
         // that still point there). The owner may reuse their own.
-        const taken = await db.maybe('SELECT owner_subject, status FROM shares WHERE host = ANY($1::text[]) ORDER BY created_at DESC LIMIT 1', [aliases(host)]);
+        const taken = await db.maybe('SELECT owner_subject, status, closed_reason FROM shares WHERE host = ANY($1::text[]) ORDER BY created_at DESC LIMIT 1', [aliases(host)]);
         if (taken && (taken.status === 'active' || taken.owner_subject !== owner.subject)) {
             throw new ShareError(409, 'share.taken', taken.owner_subject === owner.subject ? 'You already have a share with that name.' : 'That address is taken. Pick another name.');
+        }
+        // A share OpenVibe closed after a report stays closed: its address keeps saying why until staff overturn the
+        // close (every report on it dismissed, which clears closed_reason). Until then the owner cannot serve it again.
+        if (taken && taken.closed_reason === 'report') {
+            throw new ShareError(409, 'share.closed_after_report', 'OpenVibe closed the share at that address after a report. Pick another name, or write to OpenVibe to have the decision looked at again.');
         }
 
         const key = newKey();
@@ -461,12 +468,51 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
     /** The open reports, newest first, with their share's owner and state (staff only; the route checks). */
     async function openReports() {
         return db.many(`SELECT r.id, r.share_id, r.host, r.reason, r.details, r.created_at, r.reporter_subject IS NOT NULL AS signed_in,
-                               s.owner_username, s.status AS share_status, s.mode,
+                               s.owner_username, s.status AS share_status, s.mode, s.closed_reason,
                                (SELECT count(*)::int FROM share_reports x WHERE x.share_id = r.share_id AND x.status = 'open') AS open_for_share
                           FROM share_reports r JOIN shares s ON s.id = r.share_id
                          WHERE r.status = 'open' ORDER BY r.created_at DESC LIMIT 200`);
     }
-    /** Staff act on a report: 'close' closes its share (and settles every open report on it); 'dismiss' settles one. */
+    /** The last 50 decisions, latest first, so staff can reopen one when someone writes in (staff only; the route checks). */
+    async function decidedReports() {
+        return db.many(`SELECT r.id, r.host, r.reason, r.status, r.handled_at, s.owner_username, s.status AS share_status
+                          FROM share_reports r JOIN shares s ON s.id = r.share_id
+                         WHERE r.status <> 'open' AND r.handled_at IS NOT NULL ORDER BY r.handled_at DESC LIMIT 50`);
+    }
+    /**
+     * One decision on reports, kept (plan 111): `update` changes the reports (its $1 is the staff subject, $2 their
+     * name, its own values start at $3) and RETURNs their ids, and each changed report gets a row in its history in
+     * the same statement. A report the update did not change (decided a moment before by someone else) gets none.
+     * The decision it replaces is kept first when its history lacks it: the release before this one runs on the same
+     * schema (the migration only expands) and decides without a row, so a reopen or a close over it would otherwise
+     * wipe out who decided. `was` reads the reports as they were before this statement (one snapshot), and a decision
+     * this code made has its row at exactly its handled_at (one now() for the update and the insert).
+     * Returns how many reports changed.
+     */
+    function decide(action, staff, update, values) {
+        if (!DECISIONS.has(action)) throw new Error(`not a report decision: ${action}`);
+        return db.exec(`WITH changed AS (${update}),
+                             was AS (SELECT o.id, o.status, o.handled_by, o.handled_at FROM share_reports o JOIN changed c ON c.id = o.id),
+                             kept AS (INSERT INTO share_report_decisions (report_id, action, decided_by, decided_at)
+                                      SELECT w.id, w.status, w.handled_by, w.handled_at FROM was w
+                                       WHERE w.status IN ('closed_share', 'dismissed') AND w.handled_at IS NOT NULL
+                                         AND NOT EXISTS (SELECT 1 FROM share_report_decisions d
+                                                          WHERE d.report_id = w.id AND d.action = w.status AND d.decided_at = w.handled_at))
+                        INSERT INTO share_report_decisions (report_id, action, decided_by, decided_name)
+                        SELECT id, '${action}', $1, $2::text FROM changed`, [staff.subject, staff.username ? String(staff.username).slice(0, 64) : null, ...values]);
+    }
+    /** Each report's decisions, oldest first (staff only; the route checks): { [report_id]: [{ action, decided_name, decided_at }] }. */
+    async function reportHistory(reportIds) {
+        const ids = [...new Set((reportIds || []).map(String))];
+        if (!ids.length) return {};
+        const rows = await db.many(`SELECT report_id, action, decided_name, decided_at FROM share_report_decisions
+                                     WHERE report_id = ANY($1::text[]) ORDER BY decided_at, id`, [ids]);
+        const out = {};
+        for (const row of rows) (out[row.report_id] = out[row.report_id] || []).push({ action: row.action, decided_name: row.decided_name, decided_at: row.decided_at });
+        return out;
+    }
+    /** Staff act on a report: 'close' closes its share (and settles every open report on it); 'dismiss' settles one;
+     *  'reopen' puts a decided one back in the queue. */
     async function handleReport(staff, id, action) {
         if (!isStaff(staff)) throw new ShareError(403, 'report.staff_only', 'Only OpenVibe staff handle reports.');
         const r = await db.maybe('SELECT * FROM share_reports WHERE id = $1', [String(id || '')]);
@@ -475,14 +521,38 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
             await db.exec(`UPDATE shares SET status = 'revoked', revoked_at = now(), updated_at = now(), closed_reason = 'report',
                                   policy_version = policy_version + 1 WHERE id = $1 AND status = 'active'`, [r.share_id]);
             await closed(r.share_id);
-            await db.exec(`UPDATE share_reports SET status = 'closed_share', handled_by = $2, handled_at = now() WHERE share_id = $1 AND status = 'open'`, [r.share_id, staff.subject]);
+            // The report this close acts on is settled by it too, even if someone dismissed it a moment before (a
+            // stale queue): a close with no report behind it could not be reopened, and a later dismissal would undo it.
+            await decide('closed_share', staff, `UPDATE share_reports SET status = 'closed_share', handled_by = $1, handled_at = now()
+                            WHERE share_id = $3 AND (status = 'open' OR (id = $4 AND status = 'dismissed')) RETURNING id`, [r.share_id, r.id]);
+            // A share that was closed already (a close overturned and now upheld, or a dismissal a moment before
+            // this close) is closed after this report from now on, so the close on record is the one in force: its
+            // address says why and its owner cannot make it again. Run after the reports are settled, so a dismissal
+            // racing this close cannot clear it again.
+            await db.exec(`UPDATE shares SET closed_reason = 'report', updated_at = now()
+                            WHERE id = $1 AND status <> 'active' AND closed_reason IS DISTINCT FROM 'report'`, [r.share_id]);
             return { action, share: await get(r.share_id) };
         }
         if (action === 'dismiss') {
-            await db.exec(`UPDATE share_reports SET status = 'dismissed', handled_by = $2, handled_at = now() WHERE id = $1 AND status = 'open'`, [r.id, staff.subject]);
+            await decide('dismissed', staff, `UPDATE share_reports SET status = 'dismissed', handled_by = $1, handled_at = now() WHERE id = $3 AND status = 'open' RETURNING id`, [r.id]);
+            // A close that was reopened and then dismissed is overturned: once no report on the share is open or
+            // upheld, its address stops saying it was closed after a report. The share stays closed; its owner opens it.
+            await db.exec(`UPDATE shares SET closed_reason = NULL, updated_at = now() WHERE id = $1 AND closed_reason = 'report'
+                              AND NOT EXISTS (SELECT 1 FROM share_reports WHERE share_id = $1 AND status IN ('open', 'closed_share'))`, [r.share_id]);
             return { action, share: await get(r.share_id) };
         }
-        throw new ShareError(422, 'report.invalid_action', 'Close the share or dismiss the report.');
+        if (action === 'reopen') {
+            // Someone writes in about a decision: it goes back in the queue. A close reopens every report it settled
+            // (they were decided together); the share itself stays closed until staff dismiss them all.
+            if (r.status === 'open') throw new ShareError(409, 'report.open', 'That report is open already.');
+            // The decision in force is emptied; who decided it, and who reopened it, stay in its history.
+            const n = r.status === 'closed_share'
+                ? await decide('reopened', staff, `UPDATE share_reports SET status = 'open', handled_by = NULL, handled_at = NULL WHERE share_id = $3 AND status = 'closed_share' RETURNING id`, [r.share_id])
+                : await decide('reopened', staff, `UPDATE share_reports SET status = 'open', handled_by = NULL, handled_at = NULL WHERE id = $3 AND status = 'dismissed' RETURNING id`, [r.id]);
+            if (!n) throw new ShareError(409, 'report.changed', 'That report changed. Look at the list again.');
+            return { action, share: await get(r.share_id) };
+        }
+        throw new ShareError(422, 'report.invalid_action', 'Close the share, dismiss the report or reopen a decision.');
     }
 
     // ── "Tell me when it's back" (CON-17) ───────────────────────────────────────────────────────────────────────
@@ -566,7 +636,7 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         return false;
     }
 
-    return { create, createEgress, createPreview, createParty, partyMembers, closeParty, list, get, byHost, byKey, byNode, bindNode, setPolicy, rotateKey, revoke, expireDue, nextDeadlineIn, report, openReports, handleReport, addWaiter, takeWaiters, touchConnected, flushCounters, visits, allows, view, domain };
+    return { create, createEgress, createPreview, createParty, partyMembers, closeParty, list, get, byHost, byKey, byNode, bindNode, setPolicy, rotateKey, revoke, expireDue, nextDeadlineIn, report, openReports, decidedReports, reportHistory, handleReport, addWaiter, takeWaiters, touchConnected, flushCounters, visits, allows, view, domain };
 }
 
 function iso(v) {
