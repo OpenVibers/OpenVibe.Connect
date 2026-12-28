@@ -77,7 +77,7 @@ function createLinkApi(ctx) {
     r.put('/shares/:id/party-members', async (req, res) => {
         try {
             const share = await shares.partyMembers(await shares.get(req.params.id), req.node, req.body && req.body.members);
-            proxy.forget(share.host);
+            proxy.policyChanged(share);
             return res.json({ share: brief(share) });
         } catch (err) {
             if (err instanceof ShareError) return fail(res, req, err.status, err.code, err.message);

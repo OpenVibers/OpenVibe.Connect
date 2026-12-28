@@ -1,7 +1,7 @@
 'use strict';
 
 const { ids, serviceAuth } = require('openvibe-contracts');
-const HANDLE = /^[A-Za-z0-9_]{3,24}$/;
+const { HANDLE, spelledHandle } = require('./handle');
 
 // Presentation only, after the share's gate has decided. Cache service credentials, not names:
 // a share's host and owner_username are historical and cannot identify its owner after a rename.
@@ -27,9 +27,8 @@ function createOwnerLabel({ config, fetchImpl = globalThis.fetch }) {
             const handle = person.username.toLowerCase();
             // A denial page must not link an old share address to the owner's new name.
             if (!allowed && share.owner_username?.toLowerCase() !== handle) return null;
-            const name = person.display_name;
-            return typeof name === 'string' && HANDLE.test(name) && name.toLowerCase() === handle && name !== handle
-                ? `${name} (@${handle})` : `@${handle}`;
+            const name = spelledHandle(person.display_name, handle);
+            return name !== handle ? `${name} (@${handle})` : `@${handle}`;
         } catch { return null; } // Never substitute an old username, or change a grant, on a failed lookup.
     };
 }

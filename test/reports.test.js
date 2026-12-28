@@ -245,7 +245,7 @@ const SAME = { origin: 'https://connect.openvibe.website' };
             const { id } = await t.ctx.shares.report({ host: inn.share.host, reason: 'other' });
             // As the release before this one left it: decided, with no history row.
             await db.exec("UPDATE share_reports SET status = 'dismissed', handled_by = $2, handled_at = now() - interval '3 days' WHERE id = $1", [id, staff.subject]);
-            const sql = require('fs').readFileSync(require('path').join(__dirname, '..', 'migrations', '0023_report_decisions.sql'), 'utf8');
+            const sql = require('fs').readFileSync(require('path').join(__dirname, '..', 'migrations', '0024_report_decisions.sql'), 'utf8');
             // Replayed as the role that migrates, as at boot: the service's own role may not change the schema.
             await t.asOwner(async (owner) => { await owner.exec(sql); await owner.exec(sql); });
             const rows = await db.many('SELECT action, decided_by, decided_name, decided_at FROM share_report_decisions WHERE report_id = $1', [id]);

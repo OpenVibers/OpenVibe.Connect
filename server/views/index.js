@@ -8,7 +8,9 @@
  */
 const kit = require('openvibe-shared/kit');
 const sc = require('openvibe-shared/showcase');
+const glyphs = require('openvibe-shared/glyphs');
 const { esc } = require('../render/html');
+const { spelledHandle } = require('../identity/handle');
 
 const CLIENT_URL = (base) => `${base}/ov-connect.js`;
 const MODE_TEXT = {
@@ -57,6 +59,38 @@ function picker(mode = 'named') {
 <span class="cn-pick-names"><b>@sam</b><b>@riley</b></span></div>`;
 }
 
+/**
+ * Link's tools (plan 286, the Link family 12-05): the same row as Network's strip on openvibe.link and its machines hub
+ * (OpenVibe.Network server/link/strip.js), with Connect's own Shares among them, so the addresses read as one product.
+ * Each entry is a real page: the machines hub, its pairing door (/pair lands on /machines?pair=1), and the cards of
+ * Link's home page (/send lands on #send). Jobs are a tab on each machine's card and automations have no page yet, so
+ * neither is listed until it has an address of its own.
+ */
+const LINK_SITE = 'https://openvibe.link';
+const LINK_TOOLS = [
+    { id: 'machines', label: 'Your machines', short: 'Machines', href: `${LINK_SITE}/machines`, glyph: 'computer' },
+    { id: 'shares', label: 'Your shares', short: 'Shares', href: '/', glyph: 'plug' },
+    { id: 'send', label: 'Send a file', short: 'Send', href: `${LINK_SITE}/#send`, glyph: 'send' },
+    { id: 'pair', label: 'Pair a computer', short: 'Pair', href: `${LINK_SITE}/pair`, glyph: 'plus' },
+    { id: 'browsing', label: 'Browse through a machine', short: 'Browse', href: `${LINK_SITE}/#browsing`, glyph: 'globe' },
+    { id: 'install', label: 'Install Link', short: 'Install', href: `${LINK_SITE}/#install`, glyph: 'download' },
+];
+const MACHINE_ID = /^[A-Za-z0-9_-]{1,80}$/;
+
+/**
+ * The strip. Shares is marked: the page itself on the front door, the section you are in on a share's page. `machineId`:
+ * the computer that serves this share, so Machines opens its card on the hub (the hub scrolls to #machine-<id>).
+ */
+function linkTools({ page = true, machineId = null } = {}) {
+    const links = LINK_TOOLS.map((t) => {
+        const on = t.id === 'shares';
+        const href = t.id === 'machines' && machineId && MACHINE_ID.test(String(machineId)) ? `${t.href}#machine-${machineId}` : t.href;
+        return `<a class="cn-tools-a${on ? ' is-on' : ''}" href="${esc(href)}" title="${esc(t.label)}"${on ? ` aria-current="${page ? 'page' : 'true'}"` : ''}>`
+            + `${glyphs.svg(t.glyph, { size: 18 })}<span class="cn-tools-l">${esc(t.label)}</span><span class="cn-tools-s">${esc(t.short)}</span></a>`;
+    }).join('');
+    return `<nav class="cn-tools" aria-label="Link tools">${links}</nav>`;
+}
+
 function shareRow(s, { connected }) {
     const state = s.status !== 'active' ? ['closed', 'is-closed'] : connected ? ['connected', 'is-on'] : ['not connected', 'is-off'];
     // A machine's own connection (Link's job worker reaches the internet through it): named by its machine, not by its
@@ -69,7 +103,7 @@ ${kit.icon('chevron')}</a></li>`;
     }
     return `<li class="cn-share"><a href="/shares/${esc(s.id)}">
 <span class="cn-share-dot ${state[1]}" aria-hidden="true"></span>
-<span class="cn-share-main"><b>${esc(s.host)}</b><span>${esc(state[0])} · port ${esc(s.local_port)} · ${esc(MODE_TEXT[s.mode] || s.mode)}</span></span>
+<span class="cn-share-main"><b>${esc(s.host)}</b>${s.note ? `<span class="cn-share-for">${esc(s.note)}</span>` : ''}<span>${esc(state[0])} · port ${esc(s.local_port)} · ${esc(MODE_TEXT[s.mode] || s.mode)}</span></span>
 ${kit.icon('chevron')}</a></li>`;
 }
 
@@ -102,6 +136,16 @@ function closesField(current, { keep = null } = {}) {
     return `<label class="cn-field cn-field-closes"><span>Closes by itself</span><select name="expires_in">${opts.map(([v, t]) => `<option value="${esc(v)}"${String(current) === v ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select><small>The address answers "ended" after that, and the computer is disconnected.</small></label>`;
 }
 
+/**
+ * What the share is for, in the owner's words: shown in their list, on its page and to the people let in. `ownerOnly`:
+ * a note saved before the people let in could read it, which stays the owner's until they save this form.
+ */
+function purposeField(value, { ownerOnly = false } = {}) {
+    const help = ownerOnly ? 'Only you see this for now: it was saved before the people you let in could read it. Save this form and they see it too.'
+        : 'You and the people you let in see this. Nobody else does.';
+    return `<label class="cn-field"><span>What it's for <small>(optional)</small></span><input name="note" maxlength="200" value="${esc(value || '')}" placeholder="My agent portal, for Sam to try"><small>${esc(help)}</small></label>`;
+}
+
 function createForm({ values = {}, error = null, username = '', staff = false, domain = 'openvibe.link' } = {}) {
     const handle = String(username || 'you').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'you';
     return `<form class="cn-form" method="post" action="/shares" id="new">
@@ -111,6 +155,7 @@ ${error ? `<p class="cn-error" role="alert">${esc(error)}</p>` : ''}
 <label class="cn-field"><span>Name</span><span class="cn-addr"><input name="label" required maxlength="40" pattern="[a-z0-9]([a-z0-9]|-(?=[a-z0-9])){0,39}" value="${esc(values.label || '')}" placeholder="agents" autocapitalize="none" autocomplete="off" spellcheck="false"><span class="cn-addr-tail">--${esc(handle)}.${esc(domain)}</span></span><small>a–z, 0–9 and hyphens</small></label>
 <label class="cn-field cn-field-port"><span>Port on your computer</span><input name="port" required inputmode="numeric" pattern="[0-9]{1,5}" maxlength="5" value="${esc(values.port || '')}" placeholder="8080"></label>
 </div>
+${purposeField(values.note)}
 ${closesField(values.expires_in == null ? '' : values.expires_in)}
 <fieldset class="cn-modes"><legend>Who can open it</legend>
 ${modeChoices(values.mode || 'owner', staff)}
@@ -204,7 +249,7 @@ function home({ viewer, shares = [], connectedIds = new Set(), stats = {}, baseU
             ],
         },
     });
-    const yours = yourShares({ viewer, shares, connectedIds, form, domain });
+    const yours = linkTools() + yourShares({ viewer, shares, connectedIds, form, domain });
     const at = body.indexOf('<section class="sc-room-scenes"');
     return `<div class="cn-wrap">${at < 0 ? body + yours : body.slice(0, at) + yours + body.slice(at)}</div>`;
 }
@@ -310,13 +355,16 @@ function mcpBlock(share, sessions, now) {
 ${rows}</section>`;
 }
 
+/** The viewer's own handle as they spell it (req.viewer from server/auth/sso.js viewerFrom: displayName, camelCase). */
+const viewerHandle = (viewer) => spelledHandle(viewer.displayName, viewer.username);
+
 /** The consent page of an MCP client's sign-in (CON-16): who asks, for which share, as whom. */
 function oauthConsent({ client, share, viewer, fields, ownerLabel }) {
     const hidden = Object.entries(fields).map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join('');
     let to = '';
     try { to = new URL(fields.redirect_uri).host; } catch { /* checked before */ }
     return `<div class="cn-wrap cn-page cn-narrow"><header class="cn-head"><h1>Let ${esc(client.name)} use ${esc(share.host)}?</h1>
-<p><b>${esc(client.name)}</b> asks to use <b>${esc(share.host)}</b> as ${viewer.username ? `@${esc(viewer.username)}` : 'you'}. ${ownerLabel ? `Shared by ${esc(ownerLabel)}.` : "The owner's name is unavailable."} You’ll return to <code>${esc(to)}</code>.</p></header>
+<p><b>${esc(client.name)}</b> asks to use <b>${esc(share.host)}</b> as ${viewer.username ? `@${esc(viewerHandle(viewer))}` : 'you'}. ${ownerLabel ? `Shared by ${esc(ownerLabel)}.` : "The owner's name is unavailable."} You’ll return to <code>${esc(to)}</code>.</p></header>
 <ul class="cn-fine">
 <li>It can use what this share answers, as you would. Nothing else of your OpenVibe account.</li>
 <li>It stays signed in until the share changes who it lets in, its owner signs it out, or 30 days pass unused.</li>
@@ -367,7 +415,7 @@ ${fresh}${rows}
 
 // A share's own page (plan 8.3, the Link family 12-05): its address with Copy, and Share, which opens the network's Share
 // sheet (ov-share.js through kit-web.js) with its QR code and the people and places to send it to.
-function sharePage({ share, connected, tunnel = null, visits = [], requests = [], key = null, baseUrl, notice = null, error = null, staff = false, machines = [], hooks = [], apiKeys = [], newApiKey = null, oauthSessions = [], now = Date.now() }) {
+function sharePage({ share, connected, tunnel = null, visits = [], requests = [], key = null, baseUrl, notice = null, error = null, staff = false, machines = [], hooks = [], apiKeys = [], newApiKey = null, oauthSessions = [], draft = {}, now = Date.now() }) {
     const closed = share.status !== 'active';
     const state = closed ? 'Closed' : connected ? 'Connected' : 'Not connected';
     const stateText = closed ? `Closed ${ago(share.revoked_at, now)}. The address answers "closed" and stays yours.`
@@ -383,6 +431,7 @@ ${modeChoices(share.mode, staff)}
 </fieldset>
 <label class="cn-field"><span>People (for "the people you name")</span><input name="named" maxlength="2000" value="${esc(share.named_requires_review ? '' : share.named.join(', '))}" placeholder="sam, riley" autocapitalize="none" autocomplete="off" spellcheck="false"><small>OpenVibe usernames, separated by commas</small></label>
 ${share.named_requires_review ? '<label><input type="checkbox" name="confirm_named" value="1"> I checked that these are the accounts I want to share with.</label><p>Only you can open this link until you enter and confirm the recipients again.</p>' : ''}
+${purposeField(draft.note !== undefined ? draft.note : share.note, { ownerOnly: Boolean(share.note) && !share.note_shown })}
 <label class="cn-field cn-field-port"><span>Port on your computer</span><input name="port" inputmode="numeric" pattern="[0-9]{1,5}" maxlength="5" value="${esc(share.local_port)}"></label>
 ${closesField('keep', { keep: share.expires_at ? `As it is: ${until(share.expires_at, now)}` : 'As it is: only when you close it' })}
 <label class="cn-field"><span>While your computer is off <small>(optional)</small></span><input name="offline_site" type="url" maxlength="300" value="${esc(share.offline_site || '')}" placeholder="https://yourname.openvibe.website" autocapitalize="none" autocomplete="off" spellcheck="false"><small>Send visitors to one of your OpenVibe.Space sites instead of the waiting page. The site's address alone keeps the page they asked for; with a path, everyone goes to that page.</small></label>
@@ -395,10 +444,12 @@ ${closesField('keep', { keep: share.expires_at ? `As it is: ${until(share.expire
 </section>`;
     return `<div class="cn-wrap cn-page">
 <p class="cn-back"><a href="/">${kit.icon('back')} Your shares</a></p>
+${linkTools({ page: false, machineId: share.node && share.node.id })}
 ${notice ? `<p class="cn-notice" role="status">${esc(notice)}</p>` : ''}
 ${error ? `<p class="cn-error" role="alert">${esc(error)}</p>` : ''}
 <header class="cn-head" data-cn-share="${esc(share.id)}"><span class="cn-state ${closed ? 'is-closed' : connected ? 'is-on' : 'is-off'}" role="status" aria-live="polite"><i aria-hidden="true"></i><span>${esc(state)}</span></span>
 <h1>${closed ? esc(share.host) : `<a href="${esc(share.url)}">${esc(share.host)}</a>`}</h1>
+${share.note ? `<p class="cn-for">${esc(share.note)}</p>` : ''}
 <p data-cn-line>${esc(stateText)}</p>
 ${closed ? '' : `<div class="cn-share-actions"><code id="cn-addr">${esc(share.url)}</code>
 <button type="button" class="cn-btn cn-btn-quiet" data-ovk-copy="#cn-addr" hidden>${kit.icon('copy')} Copy</button>
@@ -431,7 +482,7 @@ ${danger}
 function grantDenied({ share, viewer, ownerLabel }) {
     return `<div class="cn-wrap cn-page cn-narrow"><header class="cn-head"><span class="cn-state is-closed"><i aria-hidden="true"></i>Not for you</span>
 <h1>You can't open ${esc(share.host)}</h1>
-<p>${esc(ownerLabel || 'The share owner')} has not let ${viewer && viewer.username ? `@${esc(viewer.username)}` : 'this account'} in. Ask them to add your OpenVibe username to the share.</p></header>
+<p>${esc(ownerLabel || 'The share owner')} has not let ${viewer && viewer.username ? `@${esc(viewerHandle(viewer))}` : 'this account'} in. Ask them to add your OpenVibe username to the share.</p></header>
 <p><a class="cn-btn cn-btn-quiet" href="/auth/logout?next=${encodeURIComponent(`/grant?share=${share.id}`)}">Use another account</a></p>
 <p class="cn-fine"><a href="/report?host=${encodeURIComponent(share.host)}">Report this share</a></p></div>`;
 }
@@ -532,4 +583,4 @@ function message({ title, text, link = null }) {
 
 function notFound() { return message({ title: 'Not found', text: 'There is no page here.', link: { href: '/', label: 'OpenVibe Connect' } }); }
 
-module.exports = { home, yourShares, sharePage, grantDenied, oauthConsent, reportForm, rulesPage, reportsAdmin, message, notFound, MODE_TEXT, fmtBytes, ago, until, requestRow, size };
+module.exports = { home, yourShares, linkTools, LINK_TOOLS, sharePage, grantDenied, oauthConsent, reportForm, rulesPage, reportsAdmin, message, notFound, MODE_TEXT, fmtBytes, ago, until, requestRow, size };
