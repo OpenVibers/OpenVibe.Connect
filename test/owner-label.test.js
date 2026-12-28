@@ -32,7 +32,7 @@ const { createOwnerLabel } = require('../server/identity/owner-label');
             owner.display_name = 'NorthStar';
             const consent = await t.get(authorize, { as: owner });
             assert.equal(consent.status, 200);
-            assert.match(consent.text, /as @northstar\. Shared by NorthStar \(@northstar\)/);
+            assert.match(consent.text, /as @NorthStar\. Shared by NorthStar \(@northstar\)/);
             assert.equal(consent.headers.get('cache-control'), 'no-store');
             owner.display_name = 'NorthSTAR';
             for (const response of [
@@ -56,11 +56,11 @@ const { createOwnerLabel } = require('../server/identity/owner-label');
             const other = t.network.addUser('northstar');
             other.display_name = 'NORTHSTAR';
             const consent = await t.get(authorize, { as: owner });
-            assert.match(consent.text, /as @newstar\. Shared by NewStar \(@newstar\)/);
+            assert.match(consent.text, /as @NewStar\. Shared by NewStar \(@newstar\)/);
             assert.doesNotMatch(consent.text, /NORTHSTAR/);
             const denied = await t.get(grant, { as: other });
             assert.equal(denied.status, 403);
-            assert.match(denied.text, /The share owner has not let @northstar in/);
+            assert.match(denied.text, /The share owner has not let @NORTHSTAR in/);
             assert.doesNotMatch(denied.text, /newstar/i);
         });
 
@@ -72,7 +72,7 @@ const { createOwnerLabel } = require('../server/identity/owner-label');
                 assert.match(denied.text, /The share owner has not let @reader in/);
                 const consent = await t.get(authorize, { as: owner });
                 assert.equal(consent.status, 200);
-                assert.match(consent.text, /as @newstar\. The owner's name is unavailable/);
+                assert.match(consent.text, /as @NewStar\. The owner's name is unavailable/);
             } finally { t.network.setDown(false); }
         });
 
