@@ -96,6 +96,10 @@ wrong and what they saw. OpenVibe staff read the open reports at `/admin/reports
 is disconnected and its address then says it was closed after a report. A report keeps the reporter's account only
 when they were signed in, never an address. Each report keeps the story of its decisions: who on staff closed the
 share, dismissed it or reopened it, and when (`share_report_decisions`), and the queue shows it beside the report.
+A close holds the address: whichever share serves there is closed, and no share is made there again (from the
+website, a Link computer's address or a preview) until staff dismiss every report on it. Staff keep closed only a
+close OpenVibe made; a share its owner closed, or whose time ran out, is not blamed on a report. An older decision is
+found by its address (`/admin/reports?host=`).
 
 Connect also checks each share itself, once a day, a little after its computer connects (CON-9, the signed probe). It
 reads the share's front page through the tunnel with an `x-openvibe-probe: t=<unix>,v1=<hmac>` header, so your app can

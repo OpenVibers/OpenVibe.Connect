@@ -42,9 +42,16 @@ function createLinkApi(ctx) {
     r.post('/egress-share', async (req, res) => {
         const identity = await require('../link-egress').createEgressAuth({ config }).identity(req.body?.network_token);
         if (!identity || identity.node_id !== req.node) return fail(res, req, 403, 'egress.owner', 'Network did not confirm this computer');
-        const share = await shares.createEgress({ node: req.node, owner: identity.owner, name: identity.name, port: req.body.port });
-        proxy.forget(share.host);
-        return res.json({ share: brief(share) });
+        try {
+            const share = await shares.createEgress({ node: req.node, owner: identity.owner, name: identity.name, port: req.body.port });
+            proxy.forget(share.host);
+            return res.json({ share: brief(share) });
+        } catch (err) {
+            // As /previews and /party-shares: a refusal (a bad port, a Link address closed after a report) is a problem
+            // with its own code, not a 500.
+            if (err instanceof ShareError) return fail(res, req, err.status, err.code, err.message);
+            throw err;
+        }
     });
 
     // A preview (plan §AD.25): Network confirms whose computer this is, as for the egress share; owner-only, short-lived.

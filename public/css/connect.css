@@ -225,6 +225,8 @@
 .cn-decided { display: grid; gap: 10px; min-width: 0; }
 .cn-decided h2 { margin: 0; }
 .cn-decided > p { margin: 0; color: var(--ovk-muted); }
+.cn-report-find { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; min-width: 0; }
+.cn-report-find .cn-field { flex: 1 1 16rem; }
 .cn-report-head b, .cn-report-head span { overflow-wrap: anywhere; min-width: 0; }
 /* A report's decisions so far: who, what and when (plan 111). */
 .cn-report-story { margin: 0; padding-left: 18px; color: var(--ovk-muted); font-size: 14px; display: grid; gap: 2px; overflow-wrap: anywhere; }

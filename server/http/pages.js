@@ -271,6 +271,7 @@ function createPageRoutes(ctx) {
 
     // ── Reports (CON-9 v0): anyone reports a share; staff read them and close a share. ──────────────────────────────
     const { REPORT_REASONS } = require('../shares');
+    const REPORT_NOTICES = { close: 'The share is closed.', dismiss: 'Dismissed.', reopen: 'Reopened. It is back in the list.' };
     // Five tries an hour from one network address, counted in memory and forgotten an hour after the last counted try
     // by its own timer (server/http/report-limit.js); the process stop clears that timer (server/index.js).
     const reportLimit = createReportLimit({ now: (ctx.s && ctx.s.now) || (() => Date.now()) });
@@ -301,11 +302,16 @@ function createPageRoutes(ctx) {
     r.get('/admin/reports', async (req, res) => {
         if (!staffOnly(req, res)) return undefined;
         res.set('Cache-Control', 'private, no-store');
-        const notice = { close: 'The share is closed.', dismiss: 'Dismissed.', reopen: 'Reopened. It is back in the list.' }[req.query.done] || null;
-        const [reports, decided] = [await shares.openReports(), await shares.decidedReports()];
+        // Only these three: ?done=constructor (or any key every object has) is no notice, not a function's source.
+        const done = typeof req.query.done === 'string' && Object.hasOwn(REPORT_NOTICES, req.query.done) ? REPORT_NOTICES[req.query.done] : null;
+        // ?host=: every report on one address, however long ago it was decided (someone writes in about an old one).
+        const asked = typeof req.query.host === 'string' && req.query.host.trim() ? req.query.host.slice(0, 300) : null;
+        const address = asked ? shares.addressOf(asked) : null;
+        const notice = asked && !address ? 'That is not a share address. Paste the whole address, like name--you.openvibe.link.' : done;
+        const [reports, decided] = [await shares.openReports({ host: address }), await shares.decidedReports({ host: address })];
         // Each report's decisions so far (plan 111): a reopened one shows who decided it before, and when.
         const history = await shares.reportHistory([...reports, ...decided].map((x) => x.id));
-        return page(req, res, { title: 'Reports', body: views.reportsAdmin({ reports, decided, history, reasons: REPORT_REASONS, notice }) });
+        return page(req, res, { title: 'Reports', body: views.reportsAdmin({ reports, decided, history, reasons: REPORT_REASONS, notice, address, asked: asked && !address ? asked : '' }) });
     });
     r.post('/admin/reports/:id/:action', async (req, res) => {
         if (!staffOnly(req, res)) return undefined;
@@ -313,9 +319,14 @@ function createPageRoutes(ctx) {
         try {
             const out = await shares.handleReport(owner(req), req.params.id, req.params.action);
             if (out.action === 'close' && out.share) {
-                tunnels.close(out.share.id, 4003, 'the share was closed after a report');
+                // Every share the close stopped at that address (not only the row the report was filed on) lets its
+                // computer go now; the address forgets what it served at once.
+                for (const ended of out.ended) {
+                    tunnels.close(ended.id, 4003, 'the share was closed after a report');
+                    proxy.inspector.forget(ended.id);
+                    proxy.forget(ended.host);
+                }
                 proxy.forget(out.share.host);
-                proxy.inspector.forget(out.share.id);
             }
             // A dismissal can overturn a close: the address forgets "closed after a report" now, not after its cache.
             if (out.action === 'dismiss' && out.share) proxy.forget(out.share.host);
