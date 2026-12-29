@@ -7,6 +7,7 @@
  *   upgrade(req, socket, head)     a WebSocket upgrade: after the gate, a byte pipe to the local port
  *   isShareHost(host)              is this host a share's (the naming rule only)
  *   flush()                        write the counters gathered in memory (every 30 s, and on stop)
+ *   policyChanged(share)           who may open it changed: what is open for someone now left out ends at once
  *
  * The share comes from the Host header nginx sets ($host), never from X-Forwarded-Host or any other header a
  * visitor controls. The local app receives the request with Host `localhost:<port>`, the share's host in
@@ -40,13 +41,13 @@ function privateCache(value) {
 const AUDIT_MAX = 64 * 1024;
 const PRM = '/.well-known/oauth-protected-resource';
 
-function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = null, delegatedViewer = null, log = console, now = () => Date.now(), fetchImpl = globalThis.fetch }) {
+function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = null, delegatedViewer = null, limits = null, log = console, now = () => Date.now(), fetchImpl = globalThis.fetch }) {
     // The last requests through each share, for its owner's page (CON-8 v0; memory only).
     const inspector = require('./inspector').createInspector({ now });
     const domain = config.shares.domains || [config.shares.domain];
     const cache = new Map();          // host → { share, at }
-    const windows = new Map();        // share id → { start, count }
-    const ownerBytes = new Map();     // owner subject → { day, bytes }
+    // A share's requests per minute and its owner's bytes per day: this process only unless CONNECT_SHARED_LIMITS.
+    const shareLimits = limits || require('./share-limits').createShareLimits({ config, log, now });
     let counters = {};                // share id → { requests, bytesIn, bytesOut, visits }
 
     const isShareHost = (host) => Boolean(parseHost(host, domain));
@@ -69,6 +70,50 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         if (p) for (const d of domain) cache.delete(`${p.label}--${p.handle}.${d}`);
     }
 
+    // What is open through each share now (event streams, downloads, sockets), and each share as its last change of who
+    // may open it left it: a person the owner takes off loses what they have open at once, not at their next request.
+    const open = new Map();           // share id → Set of { who, version, end }
+    const changed = new Map();        // share id → the share after its newest policy change seen here
+    /** May what `who` opened under policy `version` stay open on `share` as it is now? */
+    function stays(share, who, version) {
+        if (share.status !== 'active') return false;
+        if (who.apiKey) return true;                              // a key is not tied to the rule; revoking it is its own step
+        if (who.oauth) return share.policy_version === version;  // its token stopped with the change (oauth.js)
+        return shares.allows(share, who);
+    }
+    /** Is a request let in on `share` (perhaps read before a change) still let in by the newest change seen here? */
+    function current(share, who) {
+        const c = changed.get(share.id);
+        return !c || c.policy_version <= share.policy_version || stays(c, who, share.policy_version);
+    }
+    function hold(share, who, end) {
+        const entry = { who, version: share.policy_version, end };
+        let set = open.get(share.id);
+        if (!set) open.set(share.id, (set = new Set()));
+        set.add(entry);
+        return () => { set.delete(entry); if (!set.size && open.get(share.id) === set) open.delete(share.id); };
+    }
+    /**
+     * Who may open a share changed (the API, the share page, a party's members): its cache goes, and what is open for
+     * someone the new rule leaves out ends now. An older change told late never wins over a newer one. → how many ended.
+     */
+    function policyChanged(share) {
+        if (!share || !share.id) return 0;
+        forget(share.host);
+        const prev = changed.get(share.id);
+        const now_ = prev && prev.policy_version > share.policy_version ? prev : share;
+        changed.delete(share.id);
+        changed.set(share.id, now_);
+        if (changed.size > 5000) changed.delete(changed.keys().next().value);
+        let ended = 0;
+        for (const e of [...(open.get(share.id) || [])]) {
+            if (e.version === now_.policy_version || stays(now_, e.who, e.version)) continue;
+            try { e.end(); } catch { /* already gone */ }
+            ended++;
+        }
+        return ended;
+    }
+
     function counter(shareId) {
         if (!counters[shareId]) counters[shareId] = { requests: 0, bytesIn: 0, bytesOut: 0, visits: {} };
         return counters[shareId];
@@ -84,18 +129,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         if (!n) return;
         const c = counter(share.id);
         if (dir === 'in') c.bytesIn += n; else c.bytesOut += n;
-        const d = today();
-        const o = ownerBytes.get(share.owner_subject);
-        if (!o || o.day !== d) ownerBytes.set(share.owner_subject, { day: d, bytes: n });
-        else o.bytes += n;
-    }
-    const overBytes = (share) => { const o = ownerBytes.get(share.owner_subject); return Boolean(o && o.day === today() && o.bytes >= config.shares.bytesPerDay); };
-    function overRate(share) {
-        const t = now();
-        const w = windows.get(share.id);
-        if (!w || t - w.start >= 60_000) { windows.set(share.id, { start: t, count: 1 }); return false; }
-        w.count++;
-        return w.count > config.shares.perMinute;
+        shareLimits.addBytes(share.owner_subject, n);
     }
 
     async function flush() {
@@ -173,7 +207,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
     }
 
     // ── Pages the gate answers itself (self-contained: a share host loads nothing from anywhere else) ──
-    function sendPage(res, status, title, text, { link = null, headers = {}, refresh = 0, note = '', report = '', notify = '' } = {}) {
+    function sendPage(res, status, title, text, { link = null, headers = {}, refresh = 0, note = '', report = '', notify = '', purpose = '' } = {}) {
         if (res.headersSent) { res.destroy(); return; }
         res.writeHead(status, {
             'content-type': 'text/html; charset=utf-8',
@@ -185,7 +219,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             'referrer-policy': 'no-referrer',
             ...headers,
         });
-        res.end(page(title, text, link, { refresh, note, report, notify }));
+        res.end(page(title, text, link, { refresh, note, report, notify, purpose }));
     }
     /** Does a response's head say it is a web page (HTML or XHTML)? `headers` is [[name, value]] or an object. */
     function isHtml(headers) {
@@ -202,8 +236,8 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         return undefined;
     }
 
-    /** The share, the person and the tunnel for a request, or an answer already sent. */
-    async function admit(req, res, share, parsedPath) {
+    /** The share, the person and the tunnel for a request, or an answer already sent. `upgrade`: a WebSocket handshake. */
+    async function admit(req, res, share, parsedPath, { upgrade: handshake = false } = {}) {
         if (share.link_egress) {
             if (!await require('../link-egress').createEgressAuth({ config, fetchImpl }).open(share, req)) {
                 sendProblem(req, res, 403, 'egress.refused', 'Connection refused', 'This session cannot use that computer.');
@@ -219,6 +253,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         // An API key (CON-16) passes without signing in; a wrong or revoked one is refused, never sent to sign in.
         const bearer = /^Bearer\s+(ovsk_\S+)$/i.exec(String(req.headers.authorization || ''));
         let who = null;
+        let person = false; // let in by the gate's own cookie: a person in a browser page, not a program or a WebSocket
         if (bearer && apiKeys) {
             const key = await apiKeys.check(share, bearer[1]);
             if (!key) { sendProblem(req, res, 401, 'bad_key', 'That key does not open this share', 'The API key is wrong, revoked, or for another share.', { json: { error: 'bad_key' } }); return null; }
@@ -241,7 +276,10 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         } else {
             const { ours } = gate.splitCookies(req.headers.cookie);
             who = ours ? gate.verify(ours, share) : null;
+            person = Boolean(who) && !handshake;
         }
+        // The share was read before a change that leaves this person out (the lookup or a check above waited): not in.
+        if (who && !current(share, who)) who = null;
         if (!who) {
             const url = grantUrl(share, parsedPath);
             if (wantsHtml(req)) { res.writeHead(302, { location: url, 'cache-control': 'no-store', 'cloudflare-cdn-cache-control': 'no-store' }); res.end(); return null; }
@@ -249,8 +287,8 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             sendProblem(req, res, 401, 'sign_in_required', 'Sign in first', 'This share asks every visitor to sign in with OpenVibe.', { json: { sign_in: url }, headers: oauth ? { 'www-authenticate': `Bearer resource_metadata="${resourceMetadata(share)}"` } : {} });
             return null;
         }
-        if (overRate(share)) { visit(share, who, { denied: true }); sendProblem(req, res, 429, 'rate_limited', 'Too many requests', 'This share had too many requests in the last minute. Try again shortly.', { headers: { 'retry-after': '30' } }); return null; }
-        if (overBytes(share)) { visit(share, who, { denied: true }); sendProblem(req, res, 429, 'over_daily_limit', 'Over today\'s limit', 'This account has reached its daily data limit. Its shares open again at midnight UTC.'); return null; }
+        if (await shareLimits.overRate(share)) { visit(share, who, { denied: true }); sendProblem(req, res, 429, 'rate_limited', 'Too many requests', 'This share had too many requests in the last minute. Try again shortly.', { headers: { 'retry-after': '30' } }); return null; }
+        if (await shareLimits.overBytes(share.owner_subject)) { visit(share, who, { denied: true }); sendProblem(req, res, 429, 'over_daily_limit', 'Over today\'s limit', 'This account has reached its daily data limit. Its shares open again at midnight UTC.'); return null; }
         const tunnel = tunnels.get(share.id);
         if (!tunnel && share.offline_site && wantsHtml(req)) {
             // CON-17: the owner named a site for when the computer is off. A bare site address keeps the page asked
@@ -267,7 +305,11 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             // Keep-online, v0 (CON-17): a browser waits on this page, asking again every 10 seconds, and lands on the app
             // the moment its computer is back; when it was last connected says how long the wait may be.
             const last = share.last_connected_at ? ` It was last connected ${ago(share.last_connected_at, now())}.` : '';
+            // What it is for, in its owner's words, on the web page only and only for a person the gate let in: never in
+            // the JSON a program (API key, MCP sign-in, delegated token) or a WebSocket gets; and never a note saved
+            // before it was shown to anyone but its owner (note_shown, migrations/0023_share_note_shown.sql).
             sendProblem(req, res, 503, 'offline', 'The computer is not connected', `Nothing is connected to ${share.host} right now.${last} If it is yours, start ov-connect on your computer.`, {
+                purpose: person && share.note && share.note_shown ? share.note : '',
                 link: { href: `${config.baseUrl}/shares/${share.id}`, text: 'Open the share page' }, headers: { 'retry-after': '10' },
                 refresh: 10, note: 'This page asks again every 10 seconds and opens the app as soon as the computer is back.',
                 notify: who && who.subject ? '/__ovc/notify' : '',
@@ -334,7 +376,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
 
         if (path === '/__ovc/callback') {
             const q = new URL(url, 'http://x').searchParams;
-            const v = gate.redeemCode(q.get('code'), share.id, share.host);
+            const v = gate.redeemCode(q.get('code'), share.id, share.host, share.policy_version);
             if (!v) return sendPage(res, 400, 'That link ran out', 'Sign-in links work once, for a minute.', { link: { href: grantUrl(share, q.get('next') || '/'), text: 'Try again' } });
             const cookie = gate.sign({ shareId: share.id, subject: v.subject, username: v.username, policyVersion: share.policy_version, host: share.host });
             res.writeHead(303, { location: gate.safeNext(q.get('next')), 'set-cookie': gate.cookieHeader(cookie), 'cache-control': 'no-store', 'cloudflare-cdn-cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
@@ -368,7 +410,13 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
 
         const admitted = await admit(req, res, share, url);
         if (!admitted) return;
+        // The visitor may have left while admit waited (the share limits on Valkey, a key or token lookup): its close
+        // has fired already, so nothing would abort a stream opened now and the app would keep it.
+        if (visitorGone(req.socket)) return;
         const { who, tunnel } = admitted;
+        // A change told in the turns since admit's check (its await) found nothing open to end: check again here, in
+        // the same turn as hold() below, so it cannot fall between the check and what is counted as open.
+        if (!current(share, who)) return sendProblem(req, res, 403, 'access_changed', 'You can no longer open this', `The owner changed who can open ${share.host}.`);
         visit(share, who);
         const rec = inspector.begin(share.id, { method: req.method, path: url, who });
         res.on('finish', () => inspector.end(rec, { status: res.statusCode }));
@@ -425,6 +473,16 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             onPause() { req.pause(); },
             onResume() { req.resume(); },
         });
+        const letGo = hold(share, who, () => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(headTimer);
+            rec.error = 'access_changed';
+            tunnel.abort(id, 'access_changed');
+            if (res.headersSent) res.destroy();
+            else sendProblem(req, res, 403, 'access_changed', 'You can no longer open this', `The owner changed who can open ${share.host}.`);
+        });
+        res.on('close', letGo);
         headTimer = setTimeout(() => {
             if (res.headersSent || finished) return;
             finished = true;
@@ -466,9 +524,14 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         const fake = rawResponder(socket);
         const share = await resolve(req, fake);
         if (!share) return;
-        const admitted = await admit(req, fake, share, String(req.url || '/'));
+        // A refused handshake may still get the gate's page (an HTML Accept), but never what the share is for.
+        const admitted = await admit(req, fake, share, String(req.url || '/'), { upgrade: true });
         if (!admitted) return;
+        // As in handle: a visitor who left during admit gets no stream (its close and end have fired already).
+        if (visitorGone(socket)) { socket.destroy(); return; }
         const { who, tunnel } = admitted;
+        // As in handle(): checked again in the same turn as hold(), after admit's await.
+        if (!current(share, who)) { sendProblem(req, fake, 403, 'access_changed', 'You can no longer open this', `The owner changed who can open ${share.host}.`); return; }
         visit(share, who);
         const rec = inspector.begin(share.id, { method: req.method, path: String(req.url || '/'), who, ws: true });
         socket.on('close', () => inspector.end(rec));
@@ -497,6 +560,8 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
             onPause() { socket.pause(); },
             onResume() { socket.resume(); },
         });
+        const letGo = hold(share, who, () => { rec.error = 'access_changed'; if (tunnel.streams.has(id)) tunnel.abort(id, 'access_changed'); socket.destroy(); });
+        socket.on('close', letGo);
         tunnel.send({ t: 'raw', id, head: headText });
         if (head && head.length) { addBytes(share, 'in', head.length); rec.in += head.length; tunnel.data(id, head); }
         socket.on('data', (chunk) => {
@@ -509,7 +574,7 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         socket.on('close', () => { if (tunnel.streams.has(id)) tunnel.abort(id, 'visitor_gone'); });
     }
 
-    function stop() { clearInterval(flusher); return flush(); }
+    function stop() { clearInterval(flusher); return Promise.all([flush(), shareLimits.stop()]); }
 
     /** The grant refused someone: counted on the share page as "turned away". */
     function denied(share, who) { visit(share, who, { denied: true }); }
@@ -597,8 +662,11 @@ function createProxy({ config, shares, tunnels, gate, apiKeys = null, oauth = nu
         });
     }
 
-    return { handle, upgrade, isShareHost, flush, forget, denied, stop, responseHeaders, forwardHeaders, deliverHook, fetchThrough, inspector };
+    return { handle, upgrade, isShareHost, flush, forget, policyChanged, denied, stop, responseHeaders, forwardHeaders, deliverHook, fetchThrough, inspector, limits: shareLimits };
 }
+
+/** The visitor's connection closed, or it sent its end (an upgrade's socket stays half open after that). */
+function visitorGone(socket) { return Boolean(!socket || socket.destroyed || socket.readableEnded); }
 
 /** Write an HTTP answer straight to an upgrade's socket (the gate's 302/401/404/502 before any tunnel opens). */
 function rawResponder(socket) {
@@ -638,17 +706,17 @@ function ago(iso, nowMs = Date.now()) {
  * The gate's own page: plain, readable in both themes, no outside resources. `refresh` (seconds) asks again by itself:
  * a meta refresh, so it works under the page's no-script CSP.
  */
-function page(title, text, link, { refresh = 0, note = '', report = '', notify = '' } = {}) {
+function page(title, text, link, { refresh = 0, note = '', report = '', notify = '', purpose = '' } = {}) {
     return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 ${refresh ? `<meta http-equiv="refresh" content="${Number(refresh) | 0}">` : ''}<meta name="robots" content="noindex"><title>${escapeHtml(title)} · OpenVibe Connect</title>
 <style>:root{color-scheme:light dark;--bg:#f6f7fb;--fg:#141824;--muted:#5b6275;--card:#fff;--line:#dfe3ee;--accent:#4B53C2}
 @media (prefers-color-scheme:dark){:root{--bg:#0d131d;--fg:#e8ecf5;--muted:#9aa3b8;--card:#141c2a;--line:#253047;--accent:#8EA0FF}}
 body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:24px max(16px,env(safe-area-inset-left))}
-main{max-width:30rem;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px}
-h1{font-size:1.35rem;margin:0 0 .5rem;text-wrap:balance}p{margin:0 0 1rem;color:var(--muted)}
+main{max-width:30rem;min-width:0;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px}
+h1{font-size:1.35rem;margin:0 0 .5rem;text-wrap:balance;overflow-wrap:anywhere}p{margin:0 0 1rem;color:var(--muted);overflow-wrap:anywhere}.for{color:var(--fg)}
 a{display:inline-block;color:var(--accent);font-weight:600;text-decoration:none;padding:10px 0;min-height:24px}a:hover{text-decoration:underline}
 .mark{font-size:.8rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin-bottom:12px}.note{font-size:.9rem;padding:10px 12px;border-radius:10px;border:1px solid var(--line)}form{margin:0 0 1rem}button{font:inherit;font-weight:600;padding:10px 16px;min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--accent);color:#fff;cursor:pointer}.report{margin:0;font-size:.85rem}.report a{font-weight:500;color:var(--muted)}</style></head>
-<body><main><div class="mark">OpenVibe Connect</div><h1>${escapeHtml(title)}</h1><p>${escapeHtml(text)}</p>${note ? `<p class="note">${escapeHtml(note)}</p>` : ''}${notify ? `<form method="post" action="${escapeHtml(notify)}"><button type="submit">Tell me when it is back</button></form>` : ''}${link ? `<a href="${escapeHtml(link.href)}">${escapeHtml(link.text)}</a>` : ''}${report ? `<p class="report"><a href="${escapeHtml(report)}">Report this share</a></p>` : ''}</main></body></html>`;
+<body><main><div class="mark">OpenVibe Connect</div><h1>${escapeHtml(title)}</h1>${purpose ? `<p class="for">What it is for: “${escapeHtml(purpose)}”</p>` : ''}<p>${escapeHtml(text)}</p>${note ? `<p class="note">${escapeHtml(note)}</p>` : ''}${notify ? `<form method="post" action="${escapeHtml(notify)}"><button type="submit">Tell me when it is back</button></form>` : ''}${link ? `<a href="${escapeHtml(link.href)}">${escapeHtml(link.text)}</a>` : ''}${report ? `<p class="report"><a href="${escapeHtml(report)}">Report this share</a></p>` : ''}</main></body></html>`;
 }
 
 module.exports = { createProxy, page, rawResponder };

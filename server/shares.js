@@ -47,9 +47,19 @@ const REPORT_REASONS = {
 };
 const SIGNIN_NOT_YET = '"Anyone signed in" opens with the abuse check. For now, name the people who may open it.';
 
+/** What a staff decision on a report can be (share_report_decisions.action). */
+const DECISIONS = new Set(['closed_share', 'dismissed', 'reopened']);
 const isStaff = (owner) => Boolean(owner && owner.role === 'admin');
 // A Space site's name: one DNS label with single hyphens, so never a share's "--" host (OpenVibe.Space's NAME_RE).
 const SITE_LABEL_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,62}$/;
+// What a share is for, in the owner's words (the Link family 12-05: an address alone said nothing): one line of at most
+// 200 characters, its spaces and line breaks folded; empty clears it. The owner and the people let in see it, nobody else.
+function purpose(value) {
+    if (!value) return null; // null, '', false, 0: no note, as an API client could always clear it
+    const text = String(value).replace(/\s+/g, ' ').trim().slice(0, 200).trim();
+    return text || null;
+}
+
 const OFFLINE_SITE_HELP = 'The fallback is one of your OpenVibe.Space sites: https://<name>.openvibe.website, optionally with a path.';
 
 /**
@@ -168,6 +178,9 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
             // Served by one of the owner's computers, as OpenVibe Link (CON-4): its Network node principal and name.
             node: row.node_id ? { id: row.node_id, name: row.node_name || 'A computer' } : null,
             note: row.note || null,
+            // The people let in read it (the waiting page) only once it was saved where that is said: a note saved
+            // before it was shown to anyone but its owner stays the owner's (migrations/0023_share_note_shown.sql).
+            note_shown: Boolean(row.note && row.note_shown),
             created_at: iso(row.created_at),
             updated_at: iso(row.updated_at),
             revoked_at: iso(row.revoked_at),
@@ -226,7 +239,7 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         const bound = mode === 'named' ? await bindRecipients(named) : {};
         const host = hostFor(label, owner.username, domain);
         if (!host) throw new ShareError(422, 'share.name_too_long', 'That name and your username make an address longer than 63 characters. Pick a shorter name.');
-        const note = input.note ? String(input.note).slice(0, 200) : null;
+        const note = purpose(input.note);
         const ttl = expiresIn(input.expires_in);
 
         const live = await db.one("SELECT count(*)::int AS n FROM shares WHERE owner_subject = $1 AND status = 'active' AND NOT link_preview", [owner.subject]);
@@ -247,9 +260,9 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         const id = s.newId('shr');
         try {
             await db.exec(
-                `INSERT INTO shares (id, owner_subject, owner_username, label, host, local_port, mode, named, key_prefix, key_hash, note, expires_at, named_subjects)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, CASE WHEN $12::int IS NULL THEN NULL ELSE now() + make_interval(secs => $12::int) END, $13::jsonb)`,
-                [id, owner.subject, String(owner.username).slice(0, 64), label, host, port, mode, JSON.stringify(named), key.slice(0, 10), sha256(key), note, ttl, JSON.stringify(bound)],
+                `INSERT INTO shares (id, owner_subject, owner_username, label, host, local_port, mode, named, key_prefix, key_hash, note, expires_at, named_subjects, note_shown)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, CASE WHEN $12::int IS NULL THEN NULL ELSE now() + make_interval(secs => $12::int) END, $13::jsonb, $14)`,
+                [id, owner.subject, String(owner.username).slice(0, 64), label, host, port, mode, JSON.stringify(named), key.slice(0, 10), sha256(key), note, ttl, JSON.stringify(bound), note !== null],
             );
         } catch (err) {
             if (err && err.code === '23505') throw new ShareError(409, 'share.taken', 'That address is taken. Pick another name.');
@@ -274,9 +287,13 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         const previous = share[BINDINGS];
         const bound = mode !== 'named' ? {} : input.named === undefined && share.mode === 'named'
             ? previous : await bindRecipients(named, previous);
-        const port = input.port === undefined ? share.local_port : Number(input.port);
-        if (!Number.isInteger(port) || port < 1 || port > 65535) throw new ShareError(422, 'share.invalid_port', 'The port is a number from 1 to 65535.');
-        const note = input.note === undefined ? share.note : (input.note ? String(input.note).slice(0, 200) : null);
+        // port and note: undefined keeps the column as it is when the row is written, so an edit that leaves one out never
+        // puts back the copy read above over one saved meanwhile (the version only moves when who may open it changes).
+        const keepPort = input.port === undefined;
+        const port = keepPort ? null : Number(input.port);
+        if (!keepPort && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new ShareError(422, 'share.invalid_port', 'The port is a number from 1 to 65535.');
+        const keepNote = input.note === undefined;
+        const note = keepNote ? null : purpose(input.note);
         const policyChanged = mode !== share.mode || JSON.stringify(named) !== JSON.stringify(share.named) || !sameBindings(bound, previous);
         // offline_site: undefined keeps it; '' / null clears it (not a policy change: nobody is signed out).
         const keepOffline = input.offline_site === undefined;
@@ -285,12 +302,12 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         const keepExpiry = input.expires_in === undefined || input.expires_in === 'keep';
         const ttl = keepExpiry ? null : expiresIn(input.expires_in);
         const changed = await db.exec(
-            `UPDATE shares SET mode = $2, named = $3::jsonb, local_port = $4, note = $5, updated_at = now(),
+            `UPDATE shares SET mode = $2, named = $3::jsonb, local_port = CASE WHEN $14::boolean THEN local_port ELSE $4::int END, note = CASE WHEN $13::boolean THEN note ELSE $5 END, note_shown = CASE WHEN $13::boolean THEN note_shown ELSE true END, updated_at = now(),
                     policy_version = policy_version + $6,
                     expires_at = CASE WHEN $7::boolean THEN expires_at WHEN $8::int IS NULL THEN NULL ELSE now() + make_interval(secs => $8::int) END,
                     offline_site = CASE WHEN $9::boolean THEN offline_site ELSE $10 END, named_subjects = $11::jsonb
               WHERE id = $1 AND policy_version = $12 AND status = 'active'`,
-            [share.id, mode, JSON.stringify(named), port, note, policyChanged ? 1 : 0, keepExpiry, ttl, keepOffline, offline, JSON.stringify(bound), share.policy_version],
+            [share.id, mode, JSON.stringify(named), port, note, policyChanged ? 1 : 0, keepExpiry, ttl, keepOffline, offline, JSON.stringify(bound), share.policy_version, keepNote, keepPort],
         );
         if (!changed) throw new ShareError(409, 'share.policy_changed', 'This policy changed. Reload it and try again.');
         return get(share.id);
@@ -462,6 +479,38 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
                           FROM share_reports r JOIN shares s ON s.id = r.share_id
                          WHERE r.status <> 'open' AND r.handled_at IS NOT NULL ORDER BY r.handled_at DESC LIMIT 50`);
     }
+    /**
+     * One decision on reports, kept (plan 111): `update` changes the reports (its $1 is the staff subject, $2 their
+     * name, its own values start at $3) and RETURNs their ids, and each changed report gets a row in its history in
+     * the same statement. A report the update did not change (decided a moment before by someone else) gets none.
+     * The decision it replaces is kept first when its history lacks it: the release before this one runs on the same
+     * schema (the migration only expands) and decides without a row, so a reopen or a close over it would otherwise
+     * wipe out who decided. `was` reads the reports as they were before this statement (one snapshot), and a decision
+     * this code made has its row at exactly its handled_at (one now() for the update and the insert).
+     * Returns how many reports changed.
+     */
+    function decide(action, staff, update, values) {
+        if (!DECISIONS.has(action)) throw new Error(`not a report decision: ${action}`);
+        return db.exec(`WITH changed AS (${update}),
+                             was AS (SELECT o.id, o.status, o.handled_by, o.handled_at FROM share_reports o JOIN changed c ON c.id = o.id),
+                             kept AS (INSERT INTO share_report_decisions (report_id, action, decided_by, decided_at)
+                                      SELECT w.id, w.status, w.handled_by, w.handled_at FROM was w
+                                       WHERE w.status IN ('closed_share', 'dismissed') AND w.handled_at IS NOT NULL
+                                         AND NOT EXISTS (SELECT 1 FROM share_report_decisions d
+                                                          WHERE d.report_id = w.id AND d.action = w.status AND d.decided_at = w.handled_at))
+                        INSERT INTO share_report_decisions (report_id, action, decided_by, decided_name)
+                        SELECT id, '${action}', $1, $2::text FROM changed`, [staff.subject, staff.username ? String(staff.username).slice(0, 64) : null, ...values]);
+    }
+    /** Each report's decisions, oldest first (staff only; the route checks): { [report_id]: [{ action, decided_name, decided_at }] }. */
+    async function reportHistory(reportIds) {
+        const ids = [...new Set((reportIds || []).map(String))];
+        if (!ids.length) return {};
+        const rows = await db.many(`SELECT report_id, action, decided_name, decided_at FROM share_report_decisions
+                                     WHERE report_id = ANY($1::text[]) ORDER BY decided_at, id`, [ids]);
+        const out = {};
+        for (const row of rows) (out[row.report_id] = out[row.report_id] || []).push({ action: row.action, decided_name: row.decided_name, decided_at: row.decided_at });
+        return out;
+    }
     /** Staff act on a report: 'close' closes its share (and settles every open report on it); 'dismiss' settles one;
      *  'reopen' puts a decided one back in the queue. */
     async function handleReport(staff, id, action) {
@@ -474,8 +523,8 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
             await closed(r.share_id);
             // The report this close acts on is settled by it too, even if someone dismissed it a moment before (a
             // stale queue): a close with no report behind it could not be reopened, and a later dismissal would undo it.
-            await db.exec(`UPDATE share_reports SET status = 'closed_share', handled_by = $2, handled_at = now()
-                            WHERE share_id = $1 AND (status = 'open' OR (id = $3 AND status = 'dismissed'))`, [r.share_id, staff.subject, r.id]);
+            await decide('closed_share', staff, `UPDATE share_reports SET status = 'closed_share', handled_by = $1, handled_at = now()
+                            WHERE share_id = $3 AND (status = 'open' OR (id = $4 AND status = 'dismissed')) RETURNING id`, [r.share_id, r.id]);
             // A share that was closed already (a close overturned and now upheld, or a dismissal a moment before
             // this close) is closed after this report from now on, so the close on record is the one in force: its
             // address says why and its owner cannot make it again. Run after the reports are settled, so a dismissal
@@ -485,7 +534,7 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
             return { action, share: await get(r.share_id) };
         }
         if (action === 'dismiss') {
-            await db.exec(`UPDATE share_reports SET status = 'dismissed', handled_by = $2, handled_at = now() WHERE id = $1 AND status = 'open'`, [r.id, staff.subject]);
+            await decide('dismissed', staff, `UPDATE share_reports SET status = 'dismissed', handled_by = $1, handled_at = now() WHERE id = $3 AND status = 'open' RETURNING id`, [r.id]);
             // A close that was reopened and then dismissed is overturned: once no report on the share is open or
             // upheld, its address stops saying it was closed after a report. The share stays closed; its owner opens it.
             await db.exec(`UPDATE shares SET closed_reason = NULL, updated_at = now() WHERE id = $1 AND closed_reason = 'report'
@@ -496,9 +545,10 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
             // Someone writes in about a decision: it goes back in the queue. A close reopens every report it settled
             // (they were decided together); the share itself stays closed until staff dismiss them all.
             if (r.status === 'open') throw new ShareError(409, 'report.open', 'That report is open already.');
+            // The decision in force is emptied; who decided it, and who reopened it, stay in its history.
             const n = r.status === 'closed_share'
-                ? await db.exec(`UPDATE share_reports SET status = 'open', handled_by = NULL, handled_at = NULL WHERE share_id = $1 AND status = 'closed_share'`, [r.share_id])
-                : await db.exec(`UPDATE share_reports SET status = 'open', handled_by = NULL, handled_at = NULL WHERE id = $1 AND status = 'dismissed'`, [r.id]);
+                ? await decide('reopened', staff, `UPDATE share_reports SET status = 'open', handled_by = NULL, handled_at = NULL WHERE share_id = $3 AND status = 'closed_share' RETURNING id`, [r.share_id])
+                : await decide('reopened', staff, `UPDATE share_reports SET status = 'open', handled_by = NULL, handled_at = NULL WHERE id = $3 AND status = 'dismissed' RETURNING id`, [r.id]);
             if (!n) throw new ShareError(409, 'report.changed', 'That report changed. Look at the list again.');
             return { action, share: await get(r.share_id) };
         }
@@ -586,7 +636,7 @@ function createShares(s, { config, resolveNamed, onClose = null, log = console }
         return false;
     }
 
-    return { create, createEgress, createPreview, createParty, partyMembers, closeParty, list, get, byHost, byKey, byNode, bindNode, setPolicy, rotateKey, revoke, expireDue, nextDeadlineIn, report, openReports, decidedReports, handleReport, addWaiter, takeWaiters, touchConnected, flushCounters, visits, allows, view, domain };
+    return { create, createEgress, createPreview, createParty, partyMembers, closeParty, list, get, byHost, byKey, byNode, bindNode, setPolicy, rotateKey, revoke, expireDue, nextDeadlineIn, report, openReports, decidedReports, reportHistory, handleReport, addWaiter, takeWaiters, touchConnected, flushCounters, visits, allows, view, domain };
 }
 
 function iso(v) {

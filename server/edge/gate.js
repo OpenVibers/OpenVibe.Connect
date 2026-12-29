@@ -24,7 +24,7 @@ function createGate({ config, now = () => Date.now() }) {
     const secret = config.shares.sessionSecret;
     if (!secret || secret.length < 32) throw new Error('CONNECT_SESSION_SECRET must be set (32+ characters): it signs the visitors\' cookies on share hosts');
     const cookieName = config.cookies.secure !== false ? '__Host-ovc' : 'ovc';
-    const codes = new Map();   // code → { shareId, subject, username, exp }
+    const codes = new Map();   // code → { shareId, subject, username, host, policyVersion, exp }
 
     const sweeper = setInterval(() => {
         const t = now();
@@ -77,17 +77,20 @@ function createGate({ config, now = () => Date.now() }) {
         return { ours, rest: rest.join('; ') };
     }
 
-    function mintCode({ shareId, subject, username, host }) {
+    // A code is bound to the policy version it was issued under: a person let in under it and removed before the code is
+    // swapped (a recipient taken off, the mode narrowed) gets no cookie for the new policy and goes through the grant again.
+    function mintCode({ shareId, subject, username, host, policyVersion }) {
         const code = crypto.randomBytes(24).toString('base64url');
-        codes.set(code, { shareId, subject, username, host, exp: now() + CODE_TTL_MS });
+        codes.set(code, { shareId, subject, username, host, policyVersion, exp: now() + CODE_TTL_MS });
         return code;
     }
-    function redeemCode(code, shareId, host) {
+    function redeemCode(code, shareId, host, policyVersion) {
         if (typeof code !== 'string') return null;
         const v = codes.get(code);
         if (!v) return null;
         codes.delete(code);
         if (v.exp <= now() || v.shareId !== shareId || v.host !== host) return null;
+        if (!Number.isInteger(v.policyVersion) || v.policyVersion !== policyVersion) return null;
         return v;
     }
 

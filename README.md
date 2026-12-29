@@ -88,12 +88,14 @@ sleeps misses nothing (CON-15, ADR-057 decision 7):
 | `signin` | anyone signed in to OpenVibe (OpenVibe staff only until the abuse check is in, as with Space's public publishing) |
 
 Public shares (no sign-in) come once the abuse check and openvibe.link's entry in the Public Suffix List are in
-(ADR-057, CON-9 and CON-21). Changing who can open a share signs everyone out of it.
+(ADR-057, CON-9 and CON-21). Changing who can open a share signs everyone out of it, and a person taken off loses
+what they have open through it at once: an event stream, a download or a WebSocket ends there and then.
 
 Anyone can report a share at [/report](https://connect.openvibe.link/report) (CON-9 v0): its address, what is
 wrong and what they saw. OpenVibe staff read the open reports at `/admin/reports` and can close a share; its computer
 is disconnected and its address then says it was closed after a report. A report keeps the reporter's account only
-when they were signed in, never an address.
+when they were signed in, never an address. Each report keeps the story of its decisions: who on staff closed the
+share, dismissed it or reopened it, and when (`share_report_decisions`), and the queue shows it beside the report.
 
 Connect also checks each share itself, once a day, a little after its computer connects (CON-9, the signed probe). It
 reads the share's front page through the tunnel with an `x-openvibe-probe: t=<unix>,v1=<hmac>` header, so your app can
@@ -162,9 +164,9 @@ With a person's OpenVibe token as a Bearer (or the session on connect.openvibe.l
 | Call | What |
 |---|---|
 | `GET /api/v1/shares` | your shares, with `connected` |
-| `POST /api/v1/shares` `{ label, port, mode?, named?, expires_in? }` | make one → `201 { share, key }` (the key is in this answer only); `expires_in` (600 s to 30 days) closes it by itself |
+| `POST /api/v1/shares` `{ label, port, mode?, named?, note?, expires_in? }` | make one → `201 { share, key }` (the key is in this answer only); `expires_in` (600 s to 30 days) closes it by itself |
 | `GET /api/v1/shares/:id` | one share |
-| `PATCH /api/v1/shares/:id` `{ mode?, named?, port?, note?, expires_in? }` | change it; `expires_in: null` keeps it open until you close it |
+| `PATCH /api/v1/shares/:id` `{ mode?, named?, port?, note?, expires_in? }` | change it; `expires_in: null` keeps it open until you close it; `note` (what it is for, one line of at most 200 characters) is read by the people let in, on the waiting page |
 | `DELETE /api/v1/shares/:id` | close it (410 from then on) |
 | `POST /api/v1/shares/:id/key` | a new key → `{ share, key }`; the connected computer is disconnected |
 | `GET /api/v1/shares/:id/visits` | who opened it in the last 7 days |
@@ -221,7 +223,7 @@ Environment: `.env.example`. Production: `/etc/openvibe/connect.env`, unit `open
 AGPL-3.0-only. The client (`public/ov-connect.js`) is part of this repository under the same license.
 
 <!-- versions:start -->
-- openvibe-contracts: v0.490.0
-- openvibe-sdk: v0.237.0
-- openvibe-shared: v4.490.0
+- openvibe-contracts: v0.521.0
+- openvibe-sdk: v0.263.0
+- openvibe-shared: v4.576.0
 <!-- versions:end -->

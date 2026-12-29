@@ -12,6 +12,8 @@ process.env.CONNECT_API_RATE_LIMIT_PER_MIN = process.env.CONNECT_API_RATE_LIMIT_
  *   t.signIn(user) → cookie header value (connect_at = a Network user token, as after /auth/callback)
  *   t.client({ key, port }) → a started ov-connect client against this server (public/ov-connect.js)
  *   t.logs(), t.dbDump()
+ *   t.asOwner(async (db) => …)   run DDL (a migration replayed) as the role that migrates: on PostgreSQL the runtime
+ *                                role is DML-only, as in production; on PGlite the one handle is the owner
  */
 const http = require('http');
 const { startNetwork } = require('./mocks');
@@ -44,7 +46,7 @@ async function boot(opts = {}) {
     const { createStore } = require('../../server/db');
     const testdb = await require('./db').testDb();
     const store = createStore(testdb.db, { now: opts.now });
-    const built = await createApp({ config, store, log, env, telemetrySink: opts.telemetrySink, accountSend: opts.accountSend, notifier: opts.notifier, probeDelayMs: opts.probeDelayMs != null ? opts.probeDelayMs : 60_000 });
+    const built = await createApp({ config, store, log, env, telemetrySink: opts.telemetrySink, accountSend: opts.accountSend, notifier: opts.notifier, valkey: opts.valkey, probeDelayMs: opts.probeDelayMs != null ? opts.probeDelayMs : 60_000 });
     await built.ctx.keys.ensure();
     const server = await new Promise((resolve) => { const s = http.createServer(built.app); s.on('upgrade', built.ctx.onUpgrade); s.listen(0, '127.0.0.1', () => resolve(s)); });
     const port = server.address().port;
@@ -127,8 +129,15 @@ async function boot(opts = {}) {
         return (await Promise.all(tables.map(async (tname) => JSON.stringify(await db.many(`SELECT * FROM "${tname}"`))))).join('\n');
     }
 
+    async function asOwner(fn) {
+        if (!testdb.directUrl) return fn(testdb.db);
+        const { createDb } = require('openvibe-sdk/db');
+        const owner = createDb({ url: testdb.directUrl, service: 'connect-test-owner', max: 1, log });
+        try { return await fn(owner); } finally { await owner.close(); }
+    }
+
     const t = {
-        base, port, network, config, ctx: built.ctx, get, share, signIn, dbDump, client, makeShare, enter,
+        base, port, network, config, ctx: built.ctx, get, share, signIn, dbDump, asOwner, client, makeShare, enter,
         logs: () => captured.join('\n'),
         async close() {
             for (const c of clients) c.stop();
