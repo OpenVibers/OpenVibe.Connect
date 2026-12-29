@@ -549,11 +549,14 @@ function rulesPage({ reasons = {}, contactEmail, copyrightEmail, domain, domains
 <p>There are none yet. Every visitor signs in with OpenVibe first. Public shares stay off until the owner's launch steps are done, including the Public Suffix List entry for ${esc(domain)}.</p></section></div>`;
 }
 
+// What closed a reported share's address, as the queue says it (shares.openReports' closed_by).
+const CLOSED_BY = { open: 'open', report: 'closed after a report', report_overturned: 'closed after a report, overturned', expired: 'ended at its time', owner: 'closed by its owner' };
+
 /**
  * The staff queue (CON-9 v0): open reports, newest first; close the share or dismiss the report. Below it the last
  * decisions, each with Reopen (plan 111), so an appeal is a click and not a database edit.
  */
-function reportsAdmin({ reports = [], decided = [], history = {}, reasons = {}, notice = null, now = Date.now() } = {}) {
+function reportsAdmin({ reports = [], decided = [], history = {}, reasons = {}, notice = null, address = null, asked = '', now = Date.now() } = {}) {
     const when = (d) => esc(ago(d instanceof Date ? d.toISOString() : d, now));
     // Who decided each report, when, and each reopen (plan 111), oldest first; the last ten when there are more.
     const DID = { closed_share: 'Share closed', dismissed: 'Dismissed', reopened: 'Reopened' };
@@ -566,15 +569,26 @@ function reportsAdmin({ reports = [], decided = [], history = {}, reasons = {}, 
     const past = decided.map((r) => `<li class="cn-report"><div class="cn-report-head"><b>${esc(r.host)}</b><span>@${esc(r.owner_username)}</span></div>
 <p><b>${r.status === 'closed_share' ? 'Share closed' : 'Dismissed'}</b> · ${esc(reasons[r.reason] || r.reason)} · ${when(r.handled_at)}</p>${story(r.id)}
 <div class="cn-report-acts"><form method="post" action="/admin/reports/${esc(r.id)}/reopen"><button class="cn-btn cn-btn-quiet" type="submit">Reopen</button></form></div></li>`).join('');
-    const rows = reports.map((r) => `<li class="cn-report"><div class="cn-report-head"><a href="https://${esc(r.host)}" rel="noopener noreferrer nofollow" target="_blank"><b>${esc(r.host)}</b></a><span>@${esc(r.owner_username)} · ${esc(r.mode)} · ${r.share_status === 'active' ? 'open' : 'closed'}${r.open_for_share > 1 ? ` · ${esc(r.open_for_share)} reports` : ''}</span></div>
+    // Who closed the address (shares.openReports' closed_by): only a close OpenVibe made can be kept closed; a share
+    // its owner closed, or one whose time ran out, is not blamed on a report by a click here.
+    const by = (r) => r.closed_by || (r.share_status === 'active' ? 'open' : 'owner');
+    const act = (r) => {
+        const s = by(r);
+        if (s === 'open') return `<form method="post" action="/admin/reports/${esc(r.id)}/close"><button class="cn-btn cn-btn-bad" type="submit">${kit.icon('close')} Close the share</button></form>`;
+        if (s === 'report' || s === 'report_overturned') return `<form method="post" action="/admin/reports/${esc(r.id)}/close"><button class="cn-btn cn-btn-bad" type="submit">Keep it closed</button></form>`;
+        return '';
+    };
+    const rows = reports.map((r) => `<li class="cn-report"><div class="cn-report-head"><a href="https://${esc(r.host)}" rel="noopener noreferrer nofollow" target="_blank"><b>${esc(r.host)}</b></a><span>@${esc(r.owner_username)} · ${esc(r.mode)} · ${esc(CLOSED_BY[by(r)] || 'closed')}${r.open_for_share > 1 ? ` · ${esc(r.open_for_share)} reports` : ''}</span></div>
 <p><b>${esc(reasons[r.reason] || r.reason)}</b> · ${esc(ago(r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at, now))}${r.signed_in ? ' · signed in' : ''}</p>${r.details ? `<blockquote>${esc(r.details)}</blockquote>` : ''}${story(r.id)}
-<div class="cn-report-acts">${r.share_status === 'active' ? `<form method="post" action="/admin/reports/${esc(r.id)}/close"><button class="cn-btn cn-btn-bad" type="submit">${kit.icon('close')} Close the share</button></form>` : `<form method="post" action="/admin/reports/${esc(r.id)}/close"><button class="cn-btn cn-btn-bad" type="submit">Keep it closed</button></form>`}<form method="post" action="/admin/reports/${esc(r.id)}/dismiss"><button class="cn-btn cn-btn-quiet" type="submit">Dismiss</button></form></div></li>`).join('');
+<div class="cn-report-acts">${act(r)}<form method="post" action="/admin/reports/${esc(r.id)}/dismiss"><button class="cn-btn cn-btn-quiet" type="submit">Dismiss</button></form></div></li>`).join('');
     return `<div class="cn-wrap cn-page"><header class="cn-head"><h1>Reports</h1><p>Open reports about shares, newest first. Closing a share settles every open report on it; its address then says it was closed after a report.</p></header>
 ${notice ? `<p class="cn-notice" role="status">${esc(notice)}</p>` : ''}
+${address ? `<p>Every report on <b>${esc(address)}</b>. <a href="/admin/reports">All open reports</a></p>` : ''}
 ${reports.length ? `<ol class="cn-reports">${rows}</ol>` : '<p class="cn-empty">No open reports.</p>'}
-<section class="cn-decided" aria-labelledby="cn-decided-h"><h2 id="cn-decided-h">Decided lately</h2>
+<section class="cn-decided" aria-labelledby="cn-decided-h"><h2 id="cn-decided-h">${address ? 'Decided on this address' : 'Decided lately'}</h2>
 <p>Someone wrote in about a decision? Reopen it to look again. A closed share stays closed and its address keeps saying why until you dismiss every report on it; then its owner can open it again.</p>
-${decided.length ? `<ol class="cn-reports">${past}</ol>` : '<p class="cn-empty">Nothing decided yet.</p>'}</section></div>`;
+<form class="cn-report-find" method="get" action="/admin/reports"><label class="cn-field"><span>An older decision? Find every report on an address</span><input name="host" type="text" inputmode="url" maxlength="300" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="name--you.openvibe.link" value="${esc(address || asked || '')}"></label><button class="cn-btn cn-btn-quiet" type="submit">Find</button></form>
+${decided.length ? `<ol class="cn-reports">${past}</ol>` : `<p class="cn-empty">${address ? 'Nothing decided on this address.' : 'Nothing decided yet.'}</p>`}</section></div>`;
 }
 
 function message({ title, text, link = null }) {
