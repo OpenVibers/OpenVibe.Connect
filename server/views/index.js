@@ -148,11 +148,11 @@ function purposeField(value, { ownerOnly = false } = {}) {
 
 function createForm({ values = {}, error = null, username = '', staff = false, domain = 'openvibe.link' } = {}) {
     const handle = String(username || 'you').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'you';
-    return `<form class="cn-form" method="post" action="/shares" id="new">
+    return `<form class="cn-form" method="post" action="/shares">
 <h2>Make a share</h2>
 ${error ? `<p class="cn-error" role="alert">${esc(error)}</p>` : ''}
 <div class="cn-fields">
-<label class="cn-field"><span>Name</span><span class="cn-addr"><input name="label" required maxlength="40" pattern="[a-z0-9]([a-z0-9]|-(?=[a-z0-9])){0,39}" value="${esc(values.label || '')}" placeholder="agents" autocapitalize="none" autocomplete="off" spellcheck="false"><span class="cn-addr-tail">--${esc(handle)}.${esc(domain)}</span></span><small>a–z, 0–9 and hyphens</small></label>
+<label class="cn-field"><span>Name</span><span class="cn-addr"><input id="new" name="label" required maxlength="40" pattern="[a-z0-9]([a-z0-9]|-(?=[a-z0-9])){0,39}" value="${esc(values.label || '')}" placeholder="agents" autocapitalize="none" autocomplete="off" spellcheck="false"><span class="cn-addr-tail">--${esc(handle)}.${esc(domain)}</span></span><small>a–z, 0–9 and hyphens</small></label>
 <label class="cn-field cn-field-port"><span>Port on your computer</span><input name="port" required inputmode="numeric" pattern="[0-9]{1,5}" maxlength="5" value="${esc(values.port || '')}" placeholder="8080"></label>
 </div>
 ${purposeField(values.note)}
@@ -175,7 +175,7 @@ function yourShares({ viewer, shares, connectedIds, form, domain }) {
     const machineList = machines.length ? `<details class="cn-closed cn-machines"><summary>Machine connections (${machines.length})</summary><p class="cn-fine">Link makes one for each computer that runs jobs, so a job reaches the internet through that computer. Only you can open them.</p><ul class="cn-shares">${machines.map((s) => shareRow(s, { connected: connectedIds.has(s.id) })).join('')}</ul></details>` : '';
     const list = open.length
         ? `<ul class="cn-shares">${open.map((s) => shareRow(s, { connected: connectedIds.has(s.id) })).join('')}</ul>`
-        : kit.empty({ icon: 'link', title: 'No shares yet', text: 'Make one below: a name, a port and who can open it.', action: { href: '#new', label: 'Make a share', icon: 'plus' } });
+        : kit.empty({ icon: 'link', title: machines.length || closed.length ? 'No open shares made by you' : 'No shares yet', text: 'Make one below: a name, a port and who can open it.', action: { href: '#new', label: 'Make a share', icon: 'plus' } });
     const closedList = closed.length ? `<details class="cn-closed"><summary>Closed shares (${closed.length})</summary><ul class="cn-shares">${closed.map((s) => shareRow(s, { connected: false })).join('')}</ul></details>` : '';
     return `<section class="cn-yours" aria-labelledby="cn-yours-h"><h2 id="cn-yours-h">Your shares</h2>${list}${machineList}${closedList}${createForm({ domain, username: viewer.username, ...(form || {}), staff: viewer.role === 'admin' })}</section>`;
 }
@@ -191,8 +191,8 @@ function home({ viewer, shares = [], connectedIds = new Set(), stats = {}, baseU
             motif: motif(domain),
         },
         proof: [
-            { value: stats.connected, label: stats.connected === 1 ? 'share connected now' : 'shares connected now', live: true },
-            { value: stats.shares, label: 'shares open' },
+            { value: stats.connected, label: stats.connected === 1 ? 'share connected on OpenVibe now' : 'shares connected on OpenVibe now', live: true },
+            { value: stats.shares, label: stats.shares === 1 ? 'share open on OpenVibe' : 'shares open on OpenVibe' },
         ],
         scenes: [
             {
@@ -204,7 +204,8 @@ function home({ viewer, shares = [], connectedIds = new Set(), stats = {}, baseU
                     `Connected. https://agents--you.${domain} now serves localhost:8080`,
                     'GET / returned 200 (14 ms)',
                 ]),
-                action: signedIn ? { href: '#new', label: 'Make a share' } : { href: '/auth/login?next=%2F%23new', label: 'Sign in to start' },
+                // The hero is the one sign-in invitation; the signed-in list also keeps its own form link.
+                action: signedIn ? { href: '#new', label: 'Make a share' } : null,
             },
             {
                 title: 'Open it anywhere, signed in',

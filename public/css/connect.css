@@ -66,6 +66,8 @@
 @media (max-width: 599px) { .cn-tools-a { padding: 0 12px; } .cn-tools-l { display: none; } .cn-tools-s { display: inline; } }
 .cn-yours { display: grid; gap: 14px; margin: 8px 0 36px; padding: 22px; border-radius: var(--ovk-radius, 16px); border: 1px solid var(--ovk-line); background: var(--ovk-panel); }
 .cn-yours > h2 { margin: 0; }
+/* Showcase actions on this page keep the same tap size as the Kit actions. */
+.cn-wrap .sc-room-start, .cn-wrap .sc-scene-go { min-height: var(--ovk-tap, 44px); box-sizing: border-box; }
 .cn-shares { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .cn-share a { display: flex; align-items: center; gap: 12px; min-height: var(--ovk-tap, 44px); padding: 12px 14px; border-radius: 12px; border: 1px solid var(--ovk-line); background: var(--ovk-bg); color: var(--ovk-text); text-decoration: none; }
 .cn-share a:hover, .cn-share a:focus-visible { border-color: color-mix(in srgb, var(--room-accent) 55%, var(--ovk-line)); outline: 0; }
@@ -90,8 +92,10 @@
 .cn-field small { font-size: 12.5px; color: var(--ovk-muted); }
 .cn-field input, .cn-field select, .cn-addr { box-sizing: border-box; width: 100%; min-height: var(--ovk-tap, 44px); padding: 10px 12px; border-radius: 10px; border: 1px solid var(--ovk-line); background: var(--ovk-input); color: var(--ovk-text); font: inherit; font-size: 16px; }
 .cn-addr { display: flex; align-items: center; gap: 0; padding: 0 12px; min-width: 0; cursor: text; }
-.cn-addr input { flex: 0 1 auto; field-sizing: content; width: 10ch; min-width: 6ch; max-width: 100%; border: 0; padding: 10px 0; min-height: 0; background: transparent; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 16px; }
+.cn-addr input { flex: 0 1 auto; field-sizing: content; width: 10ch; min-width: 6ch; max-width: 100%; border: 0; padding: 10px 0; min-height: var(--ovk-tap, 44px); background: transparent; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 16px; }
 .cn-addr input:focus { outline: 0; }
+/* The existing #new link lands on the actual first field, even without script. */
+.cn-yours #new { scroll-margin-top: calc(var(--ovk-top, 52px) + 16px); }
 .cn-addr:focus-within, .cn-field input:focus-visible, .cn-field select:focus-visible { outline: 2px solid var(--room-accent); outline-offset: 1px; }
 .cn-addr-tail { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ovk-muted); font: 14px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .cn-modes { display: grid; gap: 8px; margin: 0; padding: 0; border: 0; min-width: 0; }
